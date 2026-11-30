@@ -31,12 +31,14 @@ def office_record(templates):
 @pytest.fixture
 def local_library(tmp_path):
     source = DEFAULT_LIBRARY
-    package = source / 'CN' / 'GB55015-2021'
-    target_package = tmp_path / 'CN' / 'GB55015-2021'
+    package = source / 'data' / 'CN' / 'GB55015-2021'
+    target_package = tmp_path / 'data' / 'CN' / 'GB55015-2021'
+    (target_package / 'archetypes').mkdir(parents=True)
     (target_package / 'schedules').mkdir(parents=True)
     shutil.copyfile(source / 'library.json', tmp_path / 'library.json')
     shutil.copyfile(package / 'assumptions.json', target_package / 'assumptions.json')
-    shutil.copyfile(package / 'Office_3A.json', target_package / 'Office_3A.json')
+    shutil.copyfile(package / 'archetypes' / 'Office_3A.json',
+                    target_package / 'archetypes' / 'Office_3A.json')
     shutil.copyfile(package / 'schedules' / 'office.sch',
                     target_package / 'schedules' / 'office.sch')
     return tmp_path
@@ -55,18 +57,18 @@ def test_bundled_catalog_contains_only_office_3a(templates):
     assert set(library['standards']) == {'CN/GB55015-2021'}
     assert set(templates) == {OFFICE_3A}
     assert DEFAULT_LIBRARY == Path(__file__).parents[1] / 'MoosasPy' / 'db' / 'template'
-    assert [path.name for path in (DEFAULT_LIBRARY / 'CN' / 'GB55015-2021').glob('*.json')] == [
-        'Office_3A.json', 'assumptions.json']
-    assert [path.name for path in (
-        DEFAULT_LIBRARY / 'CN' / 'GB55015-2021' / 'schedules').glob('*.sch')] == ['office.sch']
+    package = DEFAULT_LIBRARY / 'data' / 'CN' / 'GB55015-2021'
+    assert [path.name for path in package.glob('*.json')] == ['assumptions.json']
+    assert [path.name for path in (package / 'archetypes').glob('*.json')] == ['Office_3A.json']
+    assert [path.name for path in (package / 'schedules').glob('*.sch')] == ['office.sch']
 
 
 def test_explicit_external_catalog_can_contain_multiple_templates(local_library):
-    package = local_library / 'CN' / 'GB55015-2021'
-    template = json.loads((package / 'Office_3A.json').read_text(encoding='utf-8'))
+    package = local_library / 'data' / 'CN' / 'GB55015-2021'
+    template = json.loads((package / 'archetypes' / 'Office_3A.json').read_text(encoding='utf-8'))
     template['BuildingTemplate']['metadata']['id'] = 'CN_GB55015-2021_Office_4A'
     template['BuildingTemplate']['metadata']['climate_zone'] = '4A'
-    (package / 'Office_4A.json').write_text(json.dumps(template), encoding='utf-8')
+    (package / 'archetypes' / 'Office_4A.json').write_text(json.dumps(template), encoding='utf-8')
     assert set(building_templates(local_library)) == {
         OFFICE_3A, 'CN/GB55015-2021/4A/Office'}
 
@@ -78,22 +80,23 @@ def test_catalog_supports_multiple_standards_for_one_country(local_library):
     manifest['countries']['CN']['standards']['TEST-STD'] = deepcopy(first_standard)
     manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
 
-    source_package = local_library / 'CN' / 'GB55015-2021'
-    test_package = local_library / 'CN' / 'TEST-STD'
+    source_package = local_library / 'data' / 'CN' / 'GB55015-2021'
+    test_package = local_library / 'data' / 'CN' / 'TEST-STD'
+    (test_package / 'archetypes').mkdir(parents=True)
     (test_package / 'schedules').mkdir(parents=True)
     assumptions = json.loads((source_package / 'assumptions.json').read_text(encoding='utf-8'))
     assumptions['standard_metadata'] = {
         'title': 'Test standard',
     }
     (test_package / 'assumptions.json').write_text(json.dumps(assumptions), encoding='utf-8')
-    template = json.loads((source_package / 'Office_3A.json').read_text(encoding='utf-8'))
+    template = json.loads((source_package / 'archetypes' / 'Office_3A.json').read_text(encoding='utf-8'))
     metadata = template['BuildingTemplate']['metadata']
     metadata['id'] = 'CN_TEST-STD_Office_3A'
     metadata['standard_name'] = 'TEST-STD'
     metadata['standard_source'] = 'https://example.test/standard'
     shutil.copyfile(source_package / 'schedules' / 'office.sch',
                     test_package / 'schedules' / 'office.sch')
-    (test_package / 'Office_3A.json').write_text(json.dumps(template), encoding='utf-8')
+    (test_package / 'archetypes' / 'Office_3A.json').write_text(json.dumps(template), encoding='utf-8')
 
     templates = building_templates(local_library)
     assert set(templates) == {
@@ -180,7 +183,7 @@ def test_model_snapshot_round_trip_is_self_contained(local_library):
 
 
 def test_applying_multi_room_template_requires_room_selection(local_library):
-    template_file = local_library / 'CN' / 'GB55015-2021' / 'Office_3A.json'
+    template_file = local_library / 'data' / 'CN' / 'GB55015-2021' / 'archetypes' / 'Office_3A.json'
     template = json.loads(template_file.read_text(encoding='utf-8'))
     default = template['BuildingTemplate']['Space'].pop('default')
     template['BuildingTemplate']['Space'] = {
@@ -204,8 +207,8 @@ def test_applying_multi_room_template_requires_room_selection(local_library):
     ('schedule_path', 'relative .sch'),
 ])
 def test_invalid_template_catalogs_fail_explicitly(local_library, change, message):
-    package = local_library / 'CN' / 'GB55015-2021'
-    template_file = package / 'Office_3A.json'
+    package = local_library / 'data' / 'CN' / 'GB55015-2021'
+    template_file = package / 'archetypes' / 'Office_3A.json'
     template = json.loads(template_file.read_text(encoding='utf-8'))
     schedule_file = package / 'schedules' / 'office.sch'
     schedule = json.loads(schedule_file.read_text(encoding='utf-8'))
@@ -227,7 +230,7 @@ def test_invalid_template_catalogs_fail_explicitly(local_library, change, messag
 
 
 def test_schedule_loader_ignores_version_field(local_library):
-    schedule_file = local_library / 'CN' / 'GB55015-2021' / 'schedules' / 'office.sch'
+    schedule_file = local_library / 'data' / 'CN' / 'GB55015-2021' / 'schedules' / 'office.sch'
     schedule = json.loads(schedule_file.read_text(encoding='utf-8'))
     schedule['version'] = 'unvalidated'
     schedule_file.write_text(json.dumps(schedule), encoding='utf-8')
@@ -247,7 +250,7 @@ def test_metadata_registry_and_template_selection(local_library):
 
 
 def test_occupant_heat_is_not_a_template_parameter(local_library):
-    template_file = local_library / 'CN' / 'GB55015-2021' / 'Office_3A.json'
+    template_file = local_library / 'data' / 'CN' / 'GB55015-2021' / 'archetypes' / 'Office_3A.json'
     template = json.loads(template_file.read_text(encoding='utf-8'))
     template['BuildingTemplate']['Space']['default']['internal_gains']['occupant_heat'] = {
         'mode': 'constant', 'value': 75, 'unit': 'W/person'}
@@ -267,7 +270,7 @@ def test_template_snapshot_does_not_require_version_and_rejects_per_space_snapsh
 
 
 def test_numeric_values_are_limited_to_3_significant_digits(local_library):
-    template_file = local_library / 'CN' / 'GB55015-2021' / 'Office_3A.json'
+    template_file = local_library / 'data' / 'CN' / 'GB55015-2021' / 'archetypes' / 'Office_3A.json'
     template = json.loads(template_file.read_text(encoding='utf-8'))
     template['BuildingTemplate']['Envelope']['exterior_wall']['u']['value'] = 0.6123
     template_file.write_text(json.dumps(template), encoding='utf-8')
@@ -278,7 +281,7 @@ def test_numeric_values_are_limited_to_3_significant_digits(local_library):
     template_file.write_text(json.dumps(template), encoding='utf-8')
     assert building_templates(local_library)[OFFICE_3A]['BuildingTemplate']['Envelope']['exterior_wall']['u']['value'] == 0.612
 
-    assumptions_file = local_library / 'CN' / 'GB55015-2021' / 'assumptions.json'
+    assumptions_file = local_library / 'data' / 'CN' / 'GB55015-2021' / 'assumptions.json'
     assumptions = json.loads(assumptions_file.read_text(encoding='utf-8'))
     assumptions['template_assumptions']['glass_absorptance'] = 0.1234
     assumptions_file.write_text(json.dumps(assumptions), encoding='utf-8')

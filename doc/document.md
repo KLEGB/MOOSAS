@@ -519,18 +519,20 @@ referenced schedules when loading.
 ```text
 MoosasPy/db/template/
   library.json
-  CN/
-    GB55015-2021/
-      assumptions.json
-      Office_3A.json
-      schedules/
-        office.sch
+  data/
+    CN/
+      GB55015-2021/
+        assumptions.json
+        archetypes/
+          Office_3A.json
+        schedules/
+          office.sch
 ```
 
 The catalog manifest (`library.json`) groups standards by country code and lists
 each standard's supported `climate_zones` and `building_types`. Each standard's
 `assumptions.json` holds its `standard_metadata`, `template_assumptions`, and
-`operational_metadata`, and its template files live under `<country>/<standard>/`.
+`operational_metadata`, and its template files live under `data/<country>/<standard>/archetypes/`.
 
 Each record contains room groups directly under `BuildingTemplate.Space`, with
 `air_exchange`, `internal_gains`, and `system` parameters per room; `Envelope`

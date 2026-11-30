@@ -46,7 +46,7 @@ def load_building_template_library(library_path=None):
                     or not isinstance(building_types, list) or not building_types
                     or not all(isinstance(b, str) and b for b in building_types)):
                 raise ValueError(f'{namespace}: climate_zones and building_types are required')
-            package = folder / country / standard_id
+            package = folder / 'data' / country / standard_id
             assumptions_path = package / 'assumptions.json'
             if not assumptions_path.is_file():
                 raise ValueError(f'{namespace}: assumptions.json is required')
@@ -62,7 +62,7 @@ def load_building_template_library(library_path=None):
             _validate_assumptions_precision(assumptions, f'{namespace}/assumptions.json')
             standard = {'country': country, 'id': standard_id, **metadata}
             operational = {**operational, 'climate_zones': list(climate_zones), 'building_types': list(building_types)}
-            files = sorted(path for path in package.glob('*.json') if path.name != 'assumptions.json')
+            files = sorted((package / 'archetypes').glob('*.json'))
             if not files:
                 raise ValueError(f'{namespace}: no direct building templates found')
             templates = {}
