@@ -140,7 +140,7 @@ def encodeFace(obj: MoosasSettings, polygon: shapely.Geometry, normal: Vector):
     obj.params['Number_of_Vertices'] = len(coordinates)
     if Vector.dot(ccwNormal(polygon), normal) < 0:
         coordinates = coordinates[::-1]
-    coordinates = np.round(coordinates / geom.POINT_PRECISION) * geom.POINT_PRECISION
+    coordinates = geom.round(coordinates, geom.POINT_PRECISION)
     for i, point in enumerate(coordinates):
         obj.params[f'Vertex_{i + 1}_Xcoordinate'] = point[0]
         obj.params[f'Vertex_{i + 1}_Ycoordinate'] = point[1]

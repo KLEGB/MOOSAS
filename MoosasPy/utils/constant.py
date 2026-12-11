@@ -66,7 +66,8 @@ class geom:
         float or numpy.ndarray
             The rounded number or array, where each element is rounded to the nearest multiple of precision.
         """
-        return np.round(np.array(num)/precision)*precision
+        scale = 1.0 / precision
+        return np.round(np.asarray(num, dtype=float) * scale) / scale
 
 class settings:
     PLUGIN_MENU_STRING = "Moosas"

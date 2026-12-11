@@ -184,10 +184,18 @@ def _collapse_narrow_core(source, core, minimum_width):
     ]).intersection(core)
     wide = wide.simplify(0.005, preserve_topology=True)
     wide = shapely.set_precision(shapely.snap(wide, core, 1e-6).intersection(source), _GRID)
+    # Opening also trims convex-corner tips; keep only attached tips and drop isolated sub-width islands.
+    tips = [
+        part for part in _polygons(shapely.set_precision(core.difference(wide), _GRID))
+        if part.intersects(wide) and 2 * shapely.minimum_bounding_radius(part) < minimum_width
+    ]
+    if tips:
+        wide = shapely.set_precision(shapely.union_all([wide, *tips]), _GRID)
     wide = _merge_short_core_edges(wide, core)
-    removed = shapely.union_all(_polygons(
-        shapely.set_precision(core.difference(wide), _GRID)
-    ))
+    removed = shapely.union_all([
+        part for part in _polygons(shapely.set_precision(core.difference(wide), _GRID))
+        if 2 * shapely.minimum_bounding_radius(part) >= minimum_width
+    ])
     if removed.area <= 1e-7:
         return wide, []
     skeleton = shapely.union_all([

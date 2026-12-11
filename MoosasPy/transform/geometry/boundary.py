@@ -4,6 +4,7 @@ from __future__ import annotations
 from scipy.spatial.transform import Rotation as R
 
 from ...utils import np, shapely
+from ...utils.constant import geom
 from .geos import Vector
 from .polygon import GeometryBasic
 
@@ -112,7 +113,7 @@ def obb_to_face_vertices(obb_params):
         ]
     )
 
-    corners = offsets.dot(rotation_matrix) + center
+    corners = geom.round(offsets.dot(rotation_matrix) + center, geom.POINT_PRECISION)
     faces = [
         [corners[0], corners[1], corners[2], corners[3]],
         [corners[4], corners[7], corners[6], corners[5]],

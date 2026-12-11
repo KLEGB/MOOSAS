@@ -981,8 +981,11 @@ def splitFaces(face: MoosasFace, edge: MoosasEdge) -> (MoosasFace, list[MoosasFa
         return None
     # print(shapely.is_valid_reason(f2d), edge.force_2d())
     """split opaque part"""
-    innerFace = shapely.force_3d(shapely.intersection(f2d, edge.force_2d(),grid_size=geom.POINT_PRECISION), z=face.elevation)
-    outerFace = shapely.force_3d(shapely.difference(f2d, edge.force_2d(),grid_size=geom.POINT_PRECISION), z=face.elevation)
+    e2d = edge.force_2d()
+    # Keep intersection precision at 1e-7 so diagonal cuts do not tear 1mm gaps.
+    inner = e2d if shapely.covers(shapely.buffer(f2d, geom.POINT_PRECISION), e2d) else shapely.intersection(f2d, e2d, grid_size=1e-7)
+    innerFace = shapely.force_3d(inner, z=face.elevation)
+    outerFace = shapely.force_3d(shapely.difference(f2d, e2d, grid_size=1e-7), z=face.elevation)
 
     innerFace = makeValid(innerFace)[0]
     outerFace = [makeValid(outf)[0] for outf in shapely.get_parts(outerFace) if not shapely.is_empty(outf)]
@@ -993,14 +996,13 @@ def splitFaces(face: MoosasFace, edge: MoosasEdge) -> (MoosasFace, list[MoosasFa
         or any(shapely.area(part) >= f2d.area - area_tolerance for part in outerFace)
     ):
         return None
-    # outerFace = [makeValid(f)[0] for ff in outerFace for f in ff]
-    if shapely.area(innerFace) > geom.POINT_PRECISION ** 2:
+    if shapely.area(innerFace) > area_tolerance and not shapely.is_empty(shapely.buffer(innerFace, -geom.POINT_PRECISION / 2)):
         innerFace = MoosasFace(model=model,
                                faceId=model.includeGeo(innerFace, Vector([0, 0, 1]).geometry, face.category))
     else:
         return None
     for i, outf in enumerate(outerFace):
-        if shapely.area(outerFace[i]) > geom.POINT_PRECISION ** 2:
+        if shapely.area(outf) > area_tolerance and not shapely.is_empty(shapely.buffer(outf, -geom.POINT_PRECISION / 2)):
             outerFace[i] = MoosasFace(model=model,
                                       faceId=model.includeGeo(outf, Vector([0, 0, 1]).geometry, face.category))
         else:
@@ -1027,8 +1029,8 @@ def splitFaces(face: MoosasFace, edge: MoosasEdge) -> (MoosasFace, list[MoosasFa
 
         # aperture need to be split
         else:
-            innerGls = shapely.force_3d(shapely.intersection(g2d, edge.force_2d(),grid_size=geom.POINT_PRECISION), z=face.elevation)
-            outerGls = shapely.force_3d(shapely.difference(g2d, edge.force_2d(),grid_size=geom.POINT_PRECISION), z=face.elevation)
+            innerGls = shapely.force_3d(shapely.intersection(g2d, e2d, grid_size=1e-7), z=face.elevation)
+            outerGls = shapely.force_3d(shapely.difference(g2d, e2d, grid_size=1e-7), z=face.elevation)
             outerGls = shapely.get_parts(outerGls)
 
             innerGls = MoosasSkylight(model=model,
