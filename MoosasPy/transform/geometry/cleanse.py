@@ -996,13 +996,13 @@ def splitFaces(face: MoosasFace, edge: MoosasEdge) -> (MoosasFace, list[MoosasFa
         or any(shapely.area(part) >= f2d.area - area_tolerance for part in outerFace)
     ):
         return None
-    if shapely.area(innerFace) > area_tolerance and not shapely.is_empty(shapely.buffer(innerFace, -geom.POINT_PRECISION / 2)):
+    if shapely.area(innerFace) > area_tolerance and not shapely.is_empty(shapely.buffer(innerFace, -0.005)):
         innerFace = MoosasFace(model=model,
                                faceId=model.includeGeo(innerFace, Vector([0, 0, 1]).geometry, face.category))
     else:
         return None
     for i, outf in enumerate(outerFace):
-        if shapely.area(outf) > area_tolerance and not shapely.is_empty(shapely.buffer(outf, -geom.POINT_PRECISION / 2)):
+        if shapely.area(outf) > area_tolerance and not shapely.is_empty(shapely.buffer(outf, -0.005)):
             outerFace[i] = MoosasFace(model=model,
                                       faceId=model.includeGeo(outf, Vector([0, 0, 1]).geometry, face.category))
         else:

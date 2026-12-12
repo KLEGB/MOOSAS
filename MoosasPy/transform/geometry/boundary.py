@@ -251,6 +251,15 @@ def simplify_to_layered_obb(categories, normals, faces):
             raise ValueError(f'Boundary simplification found a degenerate layer {layer_index}.')
 
         obb = create_obb(vertices, (0, 0, 1))
+        obb_area = float(obb['scale'][0] * obb['scale'][1])
+        target_area = float(
+            shapely.unary_union([
+                shapely.Polygon(face[:, :2])
+                for face in level_groups[layer_index - 1]['faces']
+            ]).area
+        )
+        if target_area > min_area and obb_area > min_area:
+            obb['scale'][:2] *= float(np.sqrt(target_area / obb_area))
         obb['scale'][2] = layer_height
         obb['center'][2] = bottom_z + layer_height / 2
         obb_faces, obb_normals = obb_to_face_vertices(obb)

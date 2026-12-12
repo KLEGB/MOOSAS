@@ -141,3 +141,42 @@ def test_simplify_boundary_rejects_single_level_geometry():
 
     with pytest.raises(ValueError, match='at least two horizontal levels'):
         prepare_boundary_geometry(model)
+
+
+def test_simplify_boundary_scales_obb_to_original_plan_area_preserving_aspect_ratio():
+    model = MoosasModel()
+    l_footprint = np.array([
+        [0.0, 0.0], [10.0, 0.0], [10.0, 5.0],
+        [5.0, 5.0], [5.0, 10.0], [0.0, 10.0],
+    ])
+    faces = [
+        MoosasGeometry(
+            np.column_stack((l_footprint, np.full(len(l_footprint), z_value))),
+            f'level_{idx}',
+            np.array([0.0, 0.0, 1.0]),
+        )
+        for idx, z_value in enumerate((0.0, 3.0))
+    ]
+    for idx, (a, b) in enumerate(zip(l_footprint, np.roll(l_footprint, -1, axis=0))):
+        edge = b - a
+        normal = np.array([edge[1], -edge[0], 0.0]) / np.linalg.norm(edge)
+        quad = np.array([[a[0], a[1], 0.0], [a[0], a[1], 3.0], [b[0], b[1], 3.0], [b[0], b[1], 0.0]])
+        faces.append(MoosasGeometry(quad, f'wall_{idx}', normal))
+    model.geometryList = faces
+    model.geoId = [g.faceId for g in faces]
+    model.newIndex = len(faces)
+
+    from MoosasPy.transform.geometry.geos import Vector
+
+    simplified = prepare_boundary_geometry(model)
+    floors = [
+        shapely.Polygon(shapely.get_coordinates(g.face)[:, :2])
+        for g in simplified.geometryList
+        if abs(float(Vector(g.normal).array[2])) > 0.7
+    ]
+    assert len(floors) == 2
+    for floor in floors:
+        assert floor.area == pytest.approx(75.0, abs=0.05)
+        coords = np.asarray(floor.exterior.coords)[:-1]
+        side_lengths = sorted(np.linalg.norm(np.diff(np.vstack([coords, coords[0]]), axis=0), axis=1))
+        assert side_lengths[-1] / side_lengths[0] == pytest.approx(1.0, abs=1e-3)

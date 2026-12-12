@@ -187,8 +187,8 @@ def cap_floor_simple(boundary: shapely.Geometry, level, model: MoosasModel, base
 
     if not shapely.is_empty(boundary):
         for bound in shapely.get_parts(boundary):
-            # Independently snapped partition edges can leave sub-grid coverage seams.
-            if shapely.covers(covered, bound) or shapely.is_empty(shapely.buffer(bound, -geom.POINT_PRECISION / 2)):
+            # Independently snapped partition edges can leave sub-10 mm coverage seams.
+            if shapely.covers(covered, bound) or shapely.is_empty(shapely.buffer(bound, -0.005)):
                 continue
             bound = shapely.force_3d(bound, z=level)
             geometry_id = model.includeGeo(bound, Vector([0, 0, 1]).geometry, cat=2)
