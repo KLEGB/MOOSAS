@@ -19,6 +19,11 @@ def pack_boundaries(model: MoosasModel) -> MoosasModel:
     return contour.packing_edges(model)
 
 
+def extract_outer_boundaries(model: MoosasModel) -> MoosasModel:
+    """Extract only outer boundaries and courtyard holes from packed edges."""
+    return contour.extract_outer_boundaries(model)
+
+
 def partition_core(model: MoosasModel) -> MoosasModel:
     """Partition packed boundaries into core and perimeter zones."""
     return contour.partition_core_edges(model)

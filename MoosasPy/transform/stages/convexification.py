@@ -37,13 +37,26 @@ def convexify_model(model: MoosasModel) -> MoosasModel:
         [shapely.get_coordinates(ring, include_z=True)[:-1] for ring in shapely.get_rings(geometry.face)[1:]]
         for geometry in source_geometry
     ]
-    convex_categories, convex_ids, convex_normals, convex_faces, _ = GeometryConvexifier.convexify_faces(
-        categories,
-        face_ids,
-        normals,
-        faces,
-        holes,
-    )
+    physical_indices = [i for i, cat in enumerate(categories) if cat != 2]
+    air_indices = [i for i, cat in enumerate(categories) if cat == 2]
+
+    def _run_convexify(indices):
+        if not indices:
+            return [], [], [], []
+        return GeometryConvexifier.convexify_faces(
+            [categories[i] for i in indices],
+            [face_ids[i] for i in indices],
+            [normals[i] for i in indices],
+            [faces[i] for i in indices],
+            [holes[i] for i in indices],
+        )[:4]
+
+    phys_cats, phys_ids, phys_norms, phys_faces = _run_convexify(physical_indices)
+    air_cats, air_ids, air_norms, air_faces = _run_convexify(air_indices)
+    convex_categories = phys_cats + air_cats
+    convex_ids = phys_ids + air_ids
+    convex_normals = phys_norms + air_norms
+    convex_faces = phys_faces + air_faces
 
     # Re-absorb small or slender pieces of each split horizontal face, while
     # its fragments still share one source's properties.

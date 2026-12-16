@@ -13,11 +13,13 @@ import time
 import shapely
 import numpy as np
 
-from .stages.assembly import assemble_model, pack_boundaries, partition_convex, partition_core
+from .stages.assembly import (
+    assemble_model, extract_outer_boundaries, pack_boundaries, partition_convex, partition_core,
+)
 from .stages.boundary import prepare_boundary_geometry
 from .stages.classification import (
     attach_unmatched_shading, classify_horizontal_surfaces, classify_predefined_walls,
-    classify_vertical_surfaces, triangulate_horizontal_faces,
+    classify_vertical_surfaces,
 )
 from .stages.cleansing import (
     attach_explicit_shading, cleanse_coplanar_lines, cleanse_duplicate_walls,
@@ -148,16 +150,13 @@ def transform(
 
     options = options or TransformOptions()
 
-    if options.simplify_boundary:
+    if options.zoning_mode in ("obb", "obb_core"):
         model = prepare_boundary_geometry(model)
 
     did_convexify = False
     while True:
         t1 = time.time()
 
-        if options.triangulate_faces:
-            model = triangulate_horizontal_faces(model)
-        
         model, classified_ids, predefined_walls, unmatched = classify_horizontal_surfaces(model)
         
         if options.attach_shading:
@@ -193,7 +192,7 @@ def transform(
         t2 = time.time()
         t3 = time.time()
 
-        if options.divided_zones and not did_convexify:
+        if options.zoning_mode in ("real_convex", "outer_convex") and not did_convexify:
             model = convexify_model(model)
             did_convexify = True
             continue
@@ -204,9 +203,11 @@ def transform(
     t4 = time.time()
 
     model = pack_boundaries(model)
-    if options.insert_core:
+    if options.zoning_mode in ("outer", "outer_convex", "outer_core"):
+        model = extract_outer_boundaries(model)
+    if options.zoning_mode in ("outer_core", "obb_core"):
         model = partition_core(model)
-    elif options.divided_zones:
+    elif options.zoning_mode in ("real_convex", "outer_convex"):
         model = partition_convex(model)
     print()
     print('PACKING: Identified boundaries', len(model.edgeList))

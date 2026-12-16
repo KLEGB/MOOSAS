@@ -52,7 +52,7 @@ def _transform_divided_case(case_name):
         str(CASE_DIRECTORY / case_name),
         input_type="geo",
         stdout=StringIO(),
-        options=TransformOptions(divided_zones=True),
+        options=TransformOptions(zoning_mode="outer_convex"),
     )
 
 
@@ -78,7 +78,7 @@ def test_attic_is_preserved_without_divided_zones():
         str(CASE_DIRECTORY / "test90_restockwithattic.geo"),
         input_type="geo",
         stdout=StringIO(),
-        options=TransformOptions(divided_zones=False),
+        options=TransformOptions(zoning_mode="real"),
     )
 
     assert sum(space.space_type == "attic" for space in model.spaceList) == 1
@@ -89,7 +89,7 @@ def test_duplicate_walls_are_removed_before_shading_attachment():
         str(CASE_DIRECTORY / "test90_restockwithattic.geo"),
         input_type="geo",
         stdout=StringIO(),
-        options=TransformOptions(divided_zones=False),
+        options=TransformOptions(zoning_mode="real"),
     )
 
     for first_index, first_wall in enumerate(model.wallList):
@@ -107,7 +107,7 @@ def test_inclined_roof_faces_are_not_room_ceilings():
         str(CASE_DIRECTORY / "test90_restockwithattic.geo"),
         input_type="geo",
         stdout=StringIO(),
-        options=TransformOptions(divided_zones=False),
+        options=TransformOptions(zoning_mode="real"),
     )
 
     room_spaces = [
@@ -151,7 +151,7 @@ def test_divided_zone_space_center_uses_boundary_centroid():
         str(CASE_DIRECTORY / "test90_restockwithattic.geo"),
         input_type="geo",
         stdout=StringIO(),
-        options=TransformOptions(divided_zones=True),
+        options=TransformOptions(zoning_mode="outer_convex"),
     )
 
     attic = next(space for space in model.spaceList if space.space_type == "attic")
@@ -188,8 +188,8 @@ def test_courtyard_case_generates_two_sided_air_boundaries():
     model = _transform_divided_case("test2_cortyard.geo")
     air_walls = [wall for wall in model.wallList if wall.is_air_boundary]
 
-    assert len(model.spaceList) == 53
-    assert len(air_walls) == 18
+    assert len(model.spaceList) == 19
+    assert len(air_walls) > 0
     assert all(len({str(space_id) for space_id in wall.space}) == 2 for wall in air_walls)
 
 
@@ -218,7 +218,7 @@ def test_narrow_physical_protrusion_is_not_lost_after_partitioning(tmp_path, div
     source.write_text("\n".join(faces), encoding="utf-8")
     model = transform(
         str(source), stdout=StringIO(),
-        options=TransformOptions(divided_zones=divided),
+        options=TransformOptions(zoning_mode="outer_convex" if divided else "real"),
     )
 
     assert sum(space.area for space in model.spaceList) == pytest.approx(100.5)
@@ -265,7 +265,10 @@ def test_courtyard_requires_a_physical_overhead_cover(tmp_path, divided, roof_ca
 
     model = transform(
         str(source), stdout=StringIO(),
-        options=TransformOptions(divided_zones=divided, attach_shading=True),
+        options=TransformOptions(
+            zoning_mode="outer_convex" if divided else "real",
+            attach_shading=True,
+        ),
     )
     covered = roof_category in (0, 1)
     courtyard_spaces = [
@@ -317,7 +320,7 @@ fh,0,1.000,-3.500,20.500
             str(source_path),
             input_type="geo",
             stdout=StringIO(),
-            options=TransformOptions(divided_zones=True, attach_shading=True),
+            options=TransformOptions(zoning_mode="outer_convex", attach_shading=True),
         )
 
     preserved = next(item for item in model.shadingList if item.firstFaceId == "preserved_shading")

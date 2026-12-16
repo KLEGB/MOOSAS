@@ -48,8 +48,9 @@ def _three_story_box() -> MoosasModel:
 
 def test_boundary_options_default_to_disabled():
     options = TransformOptions()
-    assert options.simplify_boundary is False
-    assert options.insert_core is False
+    assert options.zoning_mode == "real"
+    with pytest.raises(ValueError, match="Invalid zoning_mode"):
+        TransformOptions(zoning_mode="invalid")
 
 
 def test_air_boundary_projection_creates_only_a_wall():

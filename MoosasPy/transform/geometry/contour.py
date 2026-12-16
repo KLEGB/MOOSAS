@@ -377,3 +377,67 @@ def partition_core_edges(model: MoosasContainer) -> MoosasContainer:
 def partition_convex_edges(model: MoosasContainer) -> MoosasContainer:
     """Partition packed edges into convex zones."""
     return _partition_edges(model, _convex_partitions)
+
+
+def extract_outer_boundaries(model: MoosasContainer) -> MoosasContainer:
+    """Replace internal room edges with outer building boundaries and courtyard holes."""
+    kept_edges = []
+    for bldLevel in model.levelList:
+        level_edges = [
+            edge for edge in model.edgeList
+            if edge.level == bldLevel and edge.area >= geom.ROOM_MIN_AREA
+        ]
+        if not level_edges:
+            continue
+        overhead = overhead_projection(model, bldLevel)
+        covered_edges = []
+        for edge in level_edges:
+            holes = _direct_child_holes(edge, level_edges)
+            footprint = shapely.difference(edge.force_2d(), shapely.union_all(holes))
+            if shapely.area(shapely.intersection(
+                footprint, overhead, grid_size=geom.POINT_PRECISION
+            )) > geom.AREA_PRECISION:
+                covered_edges.append(edge)
+        if not covered_edges:
+            kept_edges.extend(level_edges)
+            continue
+
+        covered_set = set(covered_edges)
+        level_kept = [edge for edge in level_edges if edge not in covered_set]
+
+        wall_counts = {}
+        for edge in covered_edges:
+            for wall in edge.wall:
+                wall_counts[wall] = wall_counts.get(wall, 0) + 1
+        outer_walls = [wall for wall, count in wall_counts.items() if count == 1]
+        if len(outer_walls) < 3:
+            kept_edges.extend(level_edges)
+            continue
+
+        wall_index_map = {wall: index for index, wall in enumerate(model.wallList)}
+        topo_edges = [
+            TopoEdge(wall_index_map[wall], wall)
+            for wall in outer_walls
+        ]
+        network = TopoNetwork(edges=topo_edges)
+        for sub_network in TopoNetwork.splitNetwork(network):
+            for bound in _partition_network(sub_network):
+                if not is_ccw(bound.geometry):
+                    bound.reverse()
+                walls = [model.wallList[topo_edge.modelId] for topo_edge in bound.edgeLoop]
+                if len(walls) < 3:
+                    continue
+                if any(shapely.equals(bound.geometry, existing.force_2d()) for existing in level_kept):
+                    continue
+                try:
+                    edge = MoosasEdge(walls, boundary=bound.geometry)
+                    if edge.is_valid():
+                        level_kept.append(edge)
+                except GeometryError:
+                    print("******Warning: GeometryError, outer boundary was skipped")
+        kept_edges.extend(level_kept)
+
+    model.edgeList = kept_edges
+    assigned_walls = {wall for edge in model.edgeList for wall in edge.wall}
+    model.wall_remain = [wall for wall in model.wallList if wall not in assigned_walls]
+    return model

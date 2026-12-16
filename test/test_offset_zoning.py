@@ -143,12 +143,11 @@ def test_large_coordinate_translation_preserves_zoning():
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("divided_zones", [False, True])
-def test_insert_core_preserves_virtual_subdivisions_and_space_types(divided_zones):
+def test_insert_core_preserves_virtual_subdivisions_and_space_types():
     case = Path(__file__).parent / "caseFile" / "test2_cortyard.geo"
     model = transform(
         str(case), input_type="geo", stdout=StringIO(),
-        options=TransformOptions(insert_core=True, divided_zones=divided_zones),
+        options=TransformOptions(zoning_mode="outer_core"),
     )
     assert model.spaceList
     assert any(wall.is_air_boundary for wall in model.wallList)
@@ -161,7 +160,7 @@ def test_insert_core_preserves_virtual_subdivisions_and_space_types(divided_zone
         assert abs(sum(space.area for space in spaces) - union.area) < 1e-5
 
 
-def _offset_model(tmp_path, footprint, *, insert_core=True):
+def _offset_model(tmp_path, footprint, *, zoning_mode="outer_core"):
     coordinates = np.asarray(footprint.exterior.coords)[:-1]
     rings = [
         ([(x, y, 0) for x, y in coordinates[::-1]], (0, 0, -1)),
@@ -182,7 +181,7 @@ def _offset_model(tmp_path, footprint, *, insert_core=True):
     path.write_text("\n".join(records), encoding="utf-8")
     return transform(
         str(path), stdout=StringIO(),
-        options=TransformOptions(insert_core=insert_core, divided_zones=True),
+        options=TransformOptions(zoning_mode=zoning_mode),
     )
 
 
@@ -239,7 +238,7 @@ def test_core_interfaces_export_as_paired_opaque_surfaces(tmp_path):
 
 def test_convex_division_without_core_keeps_internal_air_boundaries(tmp_path):
     footprint = shapely.Polygon([(0, 0), (40, 0), (40, 20), (20, 20), (20, 40), (0, 40)])
-    model = _offset_model(tmp_path, footprint, insert_core=False)
+    model = _offset_model(tmp_path, footprint, zoning_mode="outer_convex")
     internal = [wall for wall in model.wallList if not wall.isOuter]
     assert internal
     assert all(wall.is_air_boundary for wall in internal)
@@ -256,3 +255,93 @@ def test_zero_width_hole_survives_full_space_assembly(tmp_path):
         wall.force_2d() for wall in model.wallList if wall.is_air_boundary
     ])
     assert slit.difference(air_projection.buffer(0.001)).length < 1e-5
+
+
+def test_all_seven_zoning_modes_on_partitioned_l_building(tmp_path):
+    from MoosasPy.simulation.energy.runner import build_energy_input
+    from MoosasPy.simulation.weather import Location
+    from MoosasPy.simulation.weather.epw import read_weather_csv
+
+    footprint = shapely.Polygon([(0, 0), (40, 0), (40, 20), (20, 20), (20, 40), (0, 40)])
+    coordinates = np.asarray(footprint.exterior.coords)[:-1]
+    rings = [
+        ([(x, y, 0) for x, y in coordinates[::-1]], (0, 0, -1)),
+        ([(x, y, 3) for x, y in coordinates], (0, 0, 1)),
+    ]
+    for start, end in zip(coordinates, np.roll(coordinates, -1, axis=0)):
+        normal = np.array([end[1] - start[1], start[0] - end[0], 0.0])
+        normal /= np.linalg.norm(normal)
+        rings.append(([(*start, 0), (*end, 0), (*end, 3), (*start, 3)], normal))
+    # Internal wall splitting the L-shape into a rectangle and a concave L-shaped room
+    rings.append(([(0, 10, 0), (40, 10, 0), (40, 10, 3), (0, 10, 3)], (0, 1, 0)))
+
+    records = []
+    for index, (vertices, normal) in enumerate(rings):
+        records.extend([f"f,0,{index}", "fn," + ",".join(map(str, normal))])
+        records.extend("fv," + ",".join(map(str, point)) for point in vertices)
+        records.append(";")
+    path = tmp_path / "l_partitioned.geo"
+    path.write_text("\n".join(records), encoding="utf-8")
+
+    real_model = transform(str(path), stdout=StringIO(), options=TransformOptions(zoning_mode="real"))
+    assert len(real_model.spaceList) == 2
+    assert sum(space.area for space in real_model.spaceList) == pytest.approx(footprint.area)
+
+    real_convex_model = transform(
+        str(path), stdout=StringIO(), options=TransformOptions(zoning_mode="real_convex")
+    )
+    assert len(real_convex_model.spaceList) >= 3
+    assert any(
+        not wall.isOuter and not wall.is_air_boundary
+        for wall in real_convex_model.wallList
+    )
+    assert all(
+        space.force_2d().convex_hull.area - space.area == pytest.approx(0, abs=1e-4)
+        for space in real_convex_model.spaceList
+    )
+    assert sum(space.area for space in real_convex_model.spaceList) == pytest.approx(footprint.area)
+
+    outer_model = transform(str(path), stdout=StringIO(), options=TransformOptions(zoning_mode="outer"))
+    assert len(outer_model.spaceList) == 1
+    assert outer_model.spaceList[0].area == pytest.approx(footprint.area)
+
+    convex_model = transform(str(path), stdout=StringIO(), options=TransformOptions(zoning_mode="outer_convex"))
+    assert len(convex_model.spaceList) >= 2
+    assert all(
+        space.force_2d().convex_hull.area - space.area == pytest.approx(0, abs=1e-4)
+        for space in convex_model.spaceList
+    )
+    assert sum(space.area for space in convex_model.spaceList) == pytest.approx(footprint.area)
+
+    _, expected_core, _ = offset_partitions(footprint)
+    expected_core_boundary = shapely.union_all(expected_core).boundary
+    outer_core_model = transform(str(path), stdout=StringIO(), options=TransformOptions(zoning_mode="outer_core"))
+    internal_opaque = [wall for wall in outer_core_model.wallList if not wall.isOuter and not wall.is_air_boundary]
+    actual_core_boundary = shapely.union_all([wall.force_2d() for wall in internal_opaque])
+    assert expected_core_boundary.difference(actual_core_boundary.buffer(0.01)).length < 0.05
+    assert actual_core_boundary.difference(expected_core_boundary.buffer(0.01)).length < 0.05
+    assert sum(space.area for space in outer_core_model.spaceList) == pytest.approx(footprint.area)
+
+    obb_model = transform(str(path), stdout=StringIO(), options=TransformOptions(zoning_mode="obb"))
+    assert len(obb_model.spaceList) == 1
+    assert obb_model.spaceList[0].area == pytest.approx(footprint.area, rel=1e-3)
+
+    obb_core_model = transform(str(path), stdout=StringIO(), options=TransformOptions(zoning_mode="obb_core"))
+    assert len(obb_core_model.spaceList) == 5
+    assert sum(space.area for space in obb_core_model.spaceList) == pytest.approx(footprint.area, rel=1e-3)
+
+    weather = read_weather_csv(
+        Path(__file__).resolve().parents[1] / "MoosasPy" / "db" / "weather" / "545110.csv",
+        Location("545110", "BEIJING/PEKING", "-", 39.93, 116.28, 55.0, 100962.17),
+    )
+    for model in (
+        real_model,
+        real_convex_model,
+        outer_model,
+        convex_model,
+        outer_core_model,
+        obb_model,
+        obb_core_model,
+    ):
+        energy_input = build_energy_input(model, weather, template_id="CN/GB55015-2021/3A/Office")
+        assert len(energy_input.zones) == len(model.spaceList)

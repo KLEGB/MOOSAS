@@ -157,13 +157,10 @@ The current transformation options are:
 | `solve_duplicated` | `True` | Remove duplicated geometry. |
 | `solve_redundant` | `True` | Merge redundant coplanar geometry. |
 | `solve_overlap` | `True` | Resolve overlapping faces. |
-| `triangulate_faces` | `True` | Triangulate horizontal faces where required. |
 | `break_wall_vertical` | `True` | Split walls at building levels. |
 | `break_wall_horizontal` | `True` | Split walls at horizontal intersections. |
 | `attach_shading` | `False` | Retain unused faces as shading or thermal mass. |
-| `divided_zones` | `False` | Convexify complex zones. |
-| `simplify_boundary` | `False` | Simplify source boundaries before generation. |
-| `insert_core` | `False` | Generate offset perimeter/core thermal zones with opaque core/perimeter interfaces; automatically enables spatial division. Other calculation partitions remain AirBoundary surfaces. |
+| `zoning_mode` | `"real"` | Zoning strategy: `"real"` (actual rooms), `"real_convex"` (actual rooms + convex partitions), `"outer"` (outer boundary only), `"outer_convex"` (outer boundary + convex partitions), `"outer_core"` (outer boundary + core/perimeter), `"obb"` (scaled OBB per storey), or `"obb_core"` (scaled OBB + core/perimeter). |
 | `standardize` | `False` | Standardize the finalized model geometry. |
 
 With `solve_overlap=True`, fully coincident horizontal faces at the same
@@ -172,13 +169,13 @@ elevation are merged before space assembly, including faces smaller than
 overlapping incompatible openings raise an error. Partially overlapping faces
 are not removed as duplicates.
 
-With `divided_zones=True` or `insert_core=True`, small or slender pieces
-produced by convexifying a horizontal face are merged back into an
+With `zoning_mode` set to `"real_convex"`, `"outer_convex"`, `"outer_core"`, or `"obb_core"`, small or slender pieces
+produced by convexifying a horizontal face or partitioning a boundary are merged back into an
 edge-sharing piece of the same source face. A piece without such a neighbor is
 preserved and reported in the transformation log; generated face IDs can
 change.
 
-With `insert_core=True`, boundaries between actual core regions and perimeter
+With `zoning_mode` set to `"outer_core"` or `"obb_core"`, boundaries between actual core regions and perimeter
 regions are opaque, paired interzone walls using the existing wall thermal
 settings. They do not use AirBoundary `SimpleMixing`. Convex subdivisions
 inside either region and zero-width centerlines from collapsed narrow cores
@@ -199,7 +196,7 @@ from MoosasPy.transform import TransformOptions, transform
 
 options = TransformOptions(
     attach_shading=True,
-    divided_zones=True,
+    zoning_mode="outer_convex",
     standardize=True,
 )
 model = transform("massing.obj", options=options)
@@ -219,7 +216,7 @@ can change the resulting partition count.
 
 Wall loops alone do not define enclosed spaces. Open-to-sky courtyards remain
 holes in the surrounding building footprint, but are neither emitted as spaces
-or voids nor convex-partitioned by `divided_zones`. Physical overhead coverage is
+or voids nor convex-partitioned by `zoning_mode`. Physical overhead coverage is
 checked across higher storeys, so a roofed multi-storey atrium can still be
 assembled from stacked voids. Opaque roofs and glazed skylights count as cover;
 shading-only faces and air boundaries do not.

@@ -15,11 +15,15 @@ formats.
 
 The pipeline decides whether to split intersecting walls and remove resulting
 duplicates; the corresponding stages perform those operations without option flags.
-After boundary generation, the pipeline packs edges and selects core/perimeter
-partitioning when `insert_core` is enabled, convex partitioning when only
-`divided_zones` is enabled, or no partitioning otherwise, before assembling spaces.
-It also selects boundary simplification, source-face decomposition, vertical wall
-splitting, cleansing operations, void connection, shading, and standardization.
+After boundary generation, the pipeline packs edges and applies `zoning_mode`:
+`"real"` keeps all actual room zones; `"real_convex"` convex-partitions the
+actual room zones; `"outer"` extracts outer building boundaries and courtyard
+holes; `"outer_convex"` convex-partitions the outer boundaries; `"outer_core"`
+partitions the outer boundaries into core and perimeter zones; `"obb"`
+simplifies each storey to a scaled oriented bounding box; and `"obb_core"`
+partitions those OBB boxes into core and perimeter zones.
+It also selects vertical wall splitting, cleansing operations, void connection,
+shading, and standardization.
 Space assembly still receives `solve_overlap` because it controls both horizontal
 intersection processing and floor capping during floor matching.
 
