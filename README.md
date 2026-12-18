@@ -117,7 +117,9 @@ builds the wheel and source distribution and uploads them to a GitHub Release.
 
 ## License
 
-MoosasPy is distributed under the Apache License 2.0. See [LICENSE](LICENSE).
+MoosasPy is distributed under the PolyForm Noncommercial License 1.0.0
+(noncommercial use only). See [LICENSE](LICENSE). For commercial licensing,
+please contact the team below.
 
 ## Credits and Contact
 

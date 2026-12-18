@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "MOOSAS core Python package for geometry transformation and building performance analysis."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = { text = "PolyForm-Noncommercial-1.0.0" }
 authors = [
   { name = "Jun Xiao" },
   { name = "Yihui Li" },
