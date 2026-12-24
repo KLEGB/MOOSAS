@@ -32,6 +32,7 @@ import csv
 import json
 import time
 import uuid
+import shutil
 from collections import deque
 
 
@@ -1104,7 +1105,7 @@ class EnergyAirflowCoupler(object):
             raise ValueError("mode must be 'onions', 'sequence', or 'ping-pong'")
         thermal_settings = self.networkDict.get("thermal", {})
         if str(thermal_settings.get("backend", "legacy")).lower() == "5r1c":
-            result = self._ventilation_task_5r1c(hoy, iteration, inf_p, thermal_settings)
+            result = self._ventilation_task_5r1c(hoy, iteration, inf_p, thermal_settings, mode)
             self.runtime["last_airflow_result"] = result
             self.runtime["last_prj_file"] = os.path.join(result.workspace.path, "project", "model.prj")
             return result.zones
@@ -1144,27 +1145,33 @@ class EnergyAirflowCoupler(object):
             writer.writerow(row)
         self.runtime['coupling_timing_dir'] = str(folder)
 
-    def _ventilation_task_5r1c(self, hoy, iteration, inf_p, settings):
+    def _ventilation_task_5r1c(self, hoy, iteration, inf_p, settings, mode="ping-pong"):
         """Transactional solve with timing, bounded rounds and explicit fallback."""
         base_paths = self.runtime['vent_paths']
         self.runtime['coupling_default_timing_dir'] = os.path.join(base_paths.workspace, 'coupling_timing')
         saved = {key: self.runtime[key] for key in (
-            'balance_model', 'balance_state', 'balance_network_id', 'balance_parameters', 'balance_signature', 'coupling_last_diagnostics') if key in self.runtime}
+            'balance_model', 'balance_state', 'balance_network_id', 'balance_parameters', 'balance_signature', 'balance_preheat_snapshot', 'balance_last_output_state', 'coupling_last_diagnostics') if key in self.runtime}
         trial_paths = VentPaths.create(work_dir=base_paths.workspace)
         self.runtime['vent_paths'] = trial_paths
         self.runtime['coupling_call_id'] = uuid.uuid4().hex
         self.runtime['coupling_last_iteration'] = 0
         started = time.perf_counter()
         try:
-            result = self._solve_5r1c_hour(hoy, iteration, inf_p, settings)
+            result = self._solve_5r1c_hour(hoy, iteration, inf_p, settings, mode)
             self._record_coupling_timing(settings, 'hours', {
                 'call_id': self.runtime['coupling_call_id'], 'phase': self.runtime.get('coupling_phase', 'independent'),
                 'hoy': int(hoy), 'iterations': result.iteration_count,
                 'elapsed_seconds': time.perf_counter() - started,
                 'status': 'converged' if result.converged else 'tail_mean', 'error': ''})
+            if self.runtime.get('balance_preheating'):
+                matrix = np.asarray(result.mass_flow_matrix_kg_s, dtype=float).copy()
+                matrix.setflags(write=False)
+                self.runtime['balance_preheat_snapshot'] = {
+                    'state': self.runtime['balance_last_output_state'], 'matrix': matrix,
+                    'zone_ids': self.runtime['balance_model'].zone_ids, 'result': result}
             return result
         except Exception as exc:
-            for key in ('balance_model', 'balance_state', 'balance_network_id', 'balance_parameters', 'balance_signature', 'coupling_last_diagnostics'):
+            for key in ('balance_model', 'balance_state', 'balance_network_id', 'balance_parameters', 'balance_signature', 'balance_preheat_snapshot', 'balance_last_output_state', 'coupling_last_diagnostics'):
                 self.runtime.pop(key, None)
             self.runtime.update(saved)
             self.runtime['balance_failed_workspace'] = trial_paths.workspace
@@ -1176,19 +1183,37 @@ class EnergyAirflowCoupler(object):
         finally:
             self.runtime['vent_paths'] = base_paths
 
-    def _solve_5r1c_hour(self, hoy, iteration, inf_p, settings):
+    def _solve_5r1c_hour(self, hoy, iteration, inf_p, settings, mode="ping-pong"):
         """Trial solve; the caller isolates files from the committed project."""
         balance = self.runtime.get("balance_model")
-        signature = BalanceModel.input_signature(self.model, self.networkDict, settings.get('parameters'))
+        signature = (BalanceModel.input_signature(self.model, self.networkDict, settings.get('parameters')),
+                     json.dumps({k: v for k, v in settings.items() if k != 'solar_w'}, sort_keys=True, default=str))
         if (balance is None or self.runtime.get("balance_network_id") != id(self.networkDict)
                 or self.runtime.get('balance_signature') != signature):
             balance = self.buildBalanceModel(parameters=settings.get("parameters"))
+            self.runtime.pop('balance_preheat_snapshot', None)
+            self.runtime.pop('balance_last_output_state', None)
             self.runtime["balance_model"] = balance
             self.runtime["balance_state"] = balance.initial_state(settings.get("initial_temperature_c"))
             self.runtime["balance_network_id"] = id(self.networkDict)
             self.runtime["balance_parameters"] = deepcopy(settings.get("parameters") or {})
             self.runtime['balance_signature'] = signature
-        committed = self.runtime.get("balance_state") or balance.initial_state()
+        preheating = bool(self.runtime.get('balance_preheating'))
+        if preheating:
+            mode = 'ping-pong'
+        snapshot = self.runtime.get('balance_preheat_snapshot')
+        if mode == 'sequence':
+            if snapshot is None or snapshot.get('matrix') is None:
+                raise ValueError('5R1C sequence requires a valid preheat snapshot (preheat >= 1)')
+            return self._solve_5r1c_fixed_flow(hoy, settings, balance, snapshot)
+        if mode == 'onions':
+            if snapshot is None:
+                snapshot = {'state': balance.initial_state(settings.get('initial_temperature_c')),
+                            'matrix': None, 'zone_ids': balance.zone_ids, 'result': None}
+                self.runtime['balance_preheat_snapshot'] = snapshot
+            committed = snapshot['state']
+        else:
+            committed = self.runtime.get("balance_state") or balance.initial_state()
         old_t = np.asarray(committed.ta_c, dtype=float)
         trial = old_t.copy()
         cp = balance.parameters.air_specific_heat_j_kgk
@@ -1302,7 +1327,7 @@ class EnergyAirflowCoupler(object):
             full_matrix = np.mean([item[1] for item in tail], axis=0)
         candidate_t = np.asarray(candidate.ta_c, dtype=float)
         existing = {z.user_name: z for z in airflow_result.zones}
-        diagnostics = {'hoy': int(hoy), 'converged': converged, 'exit_reason': exit_reason,
+        diagnostics = {'hoy': int(hoy), 'mode': mode, 'contam_executed': True, 'converged': converged, 'exit_reason': exit_reason,
                        'iterations': self.runtime['coupling_last_iteration'], 'iteration_limit': max_coupling,
                        'tail_samples': 0 if converged else len(tail), 'policy': policy,
                        'temperature_residual_c': t_residual,
@@ -1328,7 +1353,63 @@ class EnergyAirflowCoupler(object):
                          mass_flow_matrix_kg_s=full_matrix.copy(),
                          airflow_matrix=full_matrix * afn.TIME_STEP_SECONDS / balance.parameters.air_density_kg_m3,
                          warnings=airflow_result.warnings + warning)
+        if mode != 'onions':
+            self.runtime['balance_state'] = candidate
+        self.runtime['balance_last_output_state'] = candidate
+        self.runtime['coupling_last_diagnostics'] = diagnostics
+        return result
+
+    def _solve_5r1c_fixed_flow(self, hoy, settings, balance, snapshot):
+        """Advance thermal state only; reuse kg/s, never cached heat exchange."""
+        from ..workspace import WorkspaceReport
+        if tuple(snapshot['zone_ids']) != balance.zone_ids:
+            raise ValueError('Preheat zone mapping differs from thermal model')
+        matrix = snapshot['matrix']
+        boundary = AirflowThermalBoundary.from_mass_matrix(
+            balance.zone_ids, matrix, cp_j_kgk=balance.parameters.air_specific_heat_j_kgk)
+        solar = {str(z.get('userName', k)): float(z.get('zone_transmitted_solar_w', 0.0))
+                 for k, z in self.networkDict['zones'].items()}
+        solar.update(settings.get('solar_w') or {})
+        gains = balance.gains(hoy, internal=bool(settings.get('internal_gains', True)), solar_w=solar)
+        started = time.perf_counter()
+        candidate, inner = balance.step(
+            self.runtime['balance_state'], hoy, self.runtime.get('outdoor_temperature', 25), gains,
+            boundary, ideal_hvac=bool(settings.get('ideal_hvac', True)))
+        if not np.isfinite([candidate.ta_c, candidate.ts_c, candidate.tm_c]).all():
+            raise ValueError('5R1C produced non-finite fixed-flow state')
+        # A downstream reader may inspect a .prj file. Copy the preheat project
+        # into this call's independent workspace before updating temperatures.
+        reference = snapshot['result']
+        workspace = self.runtime['vent_paths'].workspace
+        shutil.copytree(os.path.join(reference.workspace.path, 'project'),
+                        os.path.join(workspace, 'project'), dirs_exist_ok=True)
+        _write_project_temperatures(np.asarray([candidate.ta_c[balance.index[z.user_name]] for z in reference.zones]) + 273.15,
+                                    os.path.join(workspace, 'project', 'model.prj'))
+        diagnostics = {'hoy': int(hoy), 'mode': 'sequence', 'contam_executed': False,
+                       'converged': True, 'exit_reason': 'fixed_mass_flow',
+                       'iterations': 0, 'thermal_internal_iterations': inner,
+                       'flow_source': 'preheat'}
+        with open(os.path.join(workspace, 'coupling_diagnostics.json'), 'w', encoding='utf-8') as handle:
+            json.dump(diagnostics, handle, indent=2, allow_nan=False)
+        old = {z.user_name: z for z in reference.zones}
+        zones = tuple(replace(old[name], temperatures=(float(candidate.ta_c[i]),),
+                              ach_values=(float(matrix[-1, i] * afn.TIME_STEP_SECONDS /
+                                                balance.parameters.air_density_kg_m3 / balance.volume[i]),))
+                      for i, name in enumerate(balance.zone_ids))
+        result = replace(reference, zones=zones, commands=(), path_results=(),
+                         workspace=WorkspaceReport(workspace, True), converged=True,
+                         iteration_count=0, residual=0.0, mass_flow_matrix_kg_s=matrix.copy(),
+                         airflow_matrix=matrix * afn.TIME_STEP_SECONDS / balance.parameters.air_density_kg_m3,
+                         warnings=('Fixed preheat mass flow; CONTAM was not run this hour.',))
+        self._record_coupling_timing(settings, 'iterations', {
+            'call_id': self.runtime['coupling_call_id'], 'phase': self.runtime.get('coupling_phase', 'independent'),
+            'hoy': int(hoy), 'iteration': 0, 'iteration_limit': 0,
+            'elapsed_seconds': time.perf_counter() - started, 'contam_seconds': 0.0,
+            'thermal_seconds': time.perf_counter() - started, 'thermal_internal_iterations': inner,
+            'temperature_residual_c': None, 'relative_flow_residual': None,
+            'status': 'fixed_mass_flow', 'error': ''})
         self.runtime['balance_state'] = candidate
+        self.runtime['balance_last_output_state'] = candidate
         self.runtime['coupling_last_diagnostics'] = diagnostics
         return result
 
@@ -1440,6 +1521,12 @@ class EnergyAirflowCoupler(object):
         """
         Run annual ventilation comfort simulation with selectable coupling strategy.
 
+        For 5R1C, ping-pong advances the previous committed thermal state and
+        iterates CONTAM; sequence advances thermal state with immutable preheat
+        kg/s flows (requires preheat >= 1); onions restarts each hour from the
+        fixed preheat state and iterates CONTAM. Preheat always runs coupled.
+        Without preheat, ping-pong/onions use the configured initial state.
+
         Parameters
         ----------
         energyDict : dict, optional
@@ -1464,6 +1551,10 @@ class EnergyAirflowCoupler(object):
         dict
             {"zone_name": {"zone_area": ..., "ACH": [...], "Temperature": [...]} }
         """
+        selected_network = energyDict if energyDict is not None else self.networkDict
+        if (str(selected_network.get('thermal', {}).get('backend', 'legacy')).lower() == '5r1c'
+                and mode == 'sequence' and int(preheat) < 1):
+            raise ValueError('5R1C sequence requires preheat >= 1')
         self._ensure_runtime_workspace(reset=True)
         if energyDict:
             self.networkDict = energyDict
@@ -1508,7 +1599,8 @@ class EnergyAirflowCoupler(object):
         thermal_backend = str(self.networkDict.get("thermal", {}).get("backend", "legacy")).lower()
         if thermal_backend == "5r1c":
             # A new annual run starts from its configured initial state.
-            for key in ('balance_model', 'balance_state', 'balance_network_id', 'balance_signature'):
+            for key in ('balance_model', 'balance_state', 'balance_network_id', 'balance_signature',
+                        'balance_preheat_snapshot', 'balance_last_output_state', 'balance_preheating'):
                 self.runtime.pop(key, None)
             if earse_conditioned:
                 raise ValueError("earse_conditioned is not supported with the stateful 5R1C backend")
@@ -1559,9 +1651,13 @@ class EnergyAirflowCoupler(object):
             preheat_hoy = max(hoys, key=heat_at)
             self.runtime["outdoor_temperature"] = full_weather_t[preheat_hoy]
             self.runtime['coupling_phase'] = 'preheat'
-            for _ in range(int(preheat)):
-                self.ventilationTask(preheat_hoy, energyDict=self.networkDict,
-                                     iteration=iteration, inf_p=inf_p, mode=mode)
+            self.runtime['balance_preheating'] = True
+            try:
+                for _ in range(int(preheat)):
+                    self.ventilationTask(preheat_hoy, energyDict=self.networkDict,
+                                         iteration=iteration, inf_p=inf_p, mode='ping-pong')
+            finally:
+                self.runtime.pop('balance_preheating', None)
         if thermal_backend == '5r1c':
             self.runtime['balance_preheat'] = {'hoy': preheat_hoy, 'rounds': int(preheat)}
 

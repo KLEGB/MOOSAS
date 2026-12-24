@@ -22,9 +22,10 @@ class BalanceParameters:
     initial_temperature_c: float = afn.INITIAL_TEMPERATURE_C
     coupling_tolerance_c: float = afn.INTERZONE_TOLERANCE_C
     coupling_max_iterations: int = afn.INTERZONE_MAX_ITERATIONS
-    mass_surface_heat_transfer_w_m2k: float = 9.1
-    surface_air_heat_transfer_w_m2k: float = 3.45
-    internal_gain_air_fraction: float = 0.5
+    mass_surface_heat_transfer_w_m2k: float = 5.837147956866446
+    surface_air_heat_transfer_w_m2k: float = 6.473096806015784
+    internal_gain_air_fraction: float = 0.823817896864771
+    occupant_sensible_heat_w: float = OCCUPANT_SENSIBLE_HEAT_W
 
     def __post_init__(self):
         for name, value in self.__dict__.items():
@@ -288,7 +289,7 @@ class BalanceModel:
                     values[field] = (0.0 if not internal or self.programs[z].get(field) == 'ALL_ZERO'
                                      else self._program_value(z, field, hoy, 0.0))
                 internal_w[z] = self.area[i] * (
-                    values['zone_ppsm'] * OCCUPANT_SENSIBLE_HEAT_W
+                    values['zone_ppsm'] * self.parameters.occupant_sensible_heat_w
                     + values['zone_lighting'] + values['zone_equipment'])
         solar_w = solar_w or {}
         return {z: {'internal_w': float(internal_w.get(z, 0.0)), 'solar_w': float(solar_w.get(z, 0.0))}
