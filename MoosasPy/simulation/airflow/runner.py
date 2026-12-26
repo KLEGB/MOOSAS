@@ -125,6 +125,7 @@ class AirflowRunner(Runner):
         thermal=True,
         alpha=0.22,
         network_dict=None,
+        precise_steady=False,
     ):
         super().__init__(timeout_seconds=timeout_seconds, engine=engine)
         if int(max_iterations) <= 0:
@@ -148,6 +149,8 @@ class AirflowRunner(Runner):
         self.thermal = bool(thermal)
         self.alpha = float(alpha)
         self.network_dict = network_dict
+        self.precise_steady = bool(precise_steady)
+        self._steady_geometry = None
         if not np.isfinite(self.wind_speed) or self.wind_speed < 0:
             raise ValueError("wind_speed must be finite and non-negative")
 
@@ -258,6 +261,8 @@ class AirflowRunner(Runner):
             previous_ach = ach_values
 
         converged = residual <= self.convergence_tolerance
+        if self.precise_steady and not self.thermal:
+            self._steady_geometry = (project_file, airflow_paths, zones)
         return AirflowResult(
             airflow_matrix=airflow_matrix,
             zones=tuple(
@@ -314,7 +319,32 @@ class AirflowRunner(Runner):
                 item.element["userName"] = str(item.userName)
         return zones, kept_paths
 
+    def repeat_steady(self, indoor, previous):
+        """Iterate buoyancy only within the same hour and physical network."""
+        if self._steady_geometry is None or self.thermal or self.flow_multiplier != 1.:
+            raise ValueError('Prepared steady project required')
+        project, _, zones = self._steady_geometry
+        _write_project_temperatures(
+            [indoor[str(z.userName)] + 273.15 for z in zones], project)
+        flow = self._run_project(project)
+        from dataclasses import replace
+        return replace(flow, zones=previous.zones, converged=True, residual=0.)
+
+    def steady_paths(self):
+        project, paths, zones = self._steady_geometry
+        return tuple(_path_results(project, paths, zones))
+
     def _run_project(self, project_file):
+        if self.precise_steady:
+            # Keep full precision for buoyancy iteration and the mass balance check.
+            from pathlib import Path
+            p = Path(project_file)
+            lines = p.read_text().splitlines(keepends=True)
+            index = next(i for i, s in enumerate(lines) if s.startswith('!sim_af afcalc')) + 1
+            fields = lines[index].split()
+            fields[2:5] = ['200', '1e-9', '1e-10']
+            lines[index] = ' '.join(fields) + '\n'
+            p.write_text(''.join(lines))
         contam_exe = self.contam_exe or self.paths.contamx
         simread_exe = self.simread_exe or self.paths.simread
         response_path = self.response_file or self.paths.response
@@ -324,18 +354,55 @@ class AirflowRunner(Runner):
                 (simread_exe, project_file),
                 stdin=response_file,
             )
-        airflow_matrix = build_matrix(file_path=project_file)
-        try:
-            mass_flow = build_mass_matrix(file_path=project_file)
-        except (FileNotFoundError, OSError):
-            # Supports test/native adapters that provide only the legacy matrix.
-            mass_flow = np.asarray(airflow_matrix, dtype=float) * AIR_DENSITY / 3600.0
+        if self.precise_steady:
+            mass_flow = _verified_steady_mass_matrix(project_file)
+            airflow_matrix = mass_flow * (3600. / AIR_DENSITY)
+        else:
+            airflow_matrix = build_matrix(file_path=project_file)
+            try:
+                mass_flow = build_mass_matrix(file_path=project_file)
+            except (FileNotFoundError, OSError):
+                # Supports test/native adapters that provide only the legacy matrix.
+                mass_flow = np.asarray(airflow_matrix, dtype=float) * AIR_DENSITY / 3600.
         return AirflowResult(
             airflow_matrix=airflow_matrix,
             mass_flow_matrix_kg_s=mass_flow,
             commands=(contam_result, simread_result),
             workspace=WorkspaceReport(self.paths.workspace, True),
         )
+
+
+def _verified_steady_mass_matrix(project_file):
+    """Read the native steady path records, guarded by the text export and topology."""
+    from pathlib import Path
+    from .parser import read_temp
+    p = Path(project_file)
+    text = read_flowpath(p.with_suffix('.lfr'))
+    topo = read_topology(project_file)
+    n = len(read_temp(p.with_suffix('.nfr')))
+    buf = p.with_suffix('.sim').read_bytes()
+    count = len(text)
+    if count == 0 or len(topo) != count or n < 2:
+        raise ValueError('Invalid steady flow topology')
+    matches = []
+    words = np.frombuffer(buf, dtype='<i4', count=len(buf)//4)
+    for i in np.flatnonzero(words == 1):
+        if i + 4*count > len(words) or (count > 1 and words[i+4] != 2):
+            continue
+        if not np.array_equal(words[i:i+4*count:4], np.arange(1, count+1)):
+            continue
+        flows = np.frombuffer(buf, '<f4', 4*count, 4*int(i)).reshape(-1, 4)[:, 2:].astype(float)
+        if np.isfinite(flows).all() and np.allclose(flows, text, rtol=5.1e-5, atol=1e-9):
+            matches.append(flows)
+    if len(matches) != 1:
+        raise ValueError(f'Expected one unambiguous steady SIM block, found {len(matches)}')
+    if np.any((topo != -1) & ((topo < 1) | (topo >= n))):
+        raise ValueError('SIM zone out of range')
+    matrix = np.zeros((n, n))
+    src, dst = (np.where(topo == -1, n, topo) - 1).T
+    np.add.at(matrix, (src, dst), np.maximum(matches[0], 0).sum(axis=1))
+    np.add.at(matrix, (dst, src), -np.minimum(matches[0], 0).sum(axis=1))
+    return matrix
 
 
 def _path_results(project_file, paths, zones, multiplier=1.0):

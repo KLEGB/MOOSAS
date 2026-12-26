@@ -116,9 +116,11 @@ class EnergyAirflowCoupler(object):
             resRay = np.array([1.0 if r is not None else 0 for r in resRay])
             resRay = resRay.reshape(len(ray_paths), int(len(resRay) / len(ray_paths)))
 
-        for i, ps in enumerate(ray_paths):
-            for sky in self.skySeries:
-                self.pathRadIntensity[ps.userName].append(np.sum(resRay[i] * sky.values * fixMatrix[i]) * 1000)
+        if ray_paths:
+            irradiance = (resRay * np.asarray(fixMatrix)) @ np.asarray(
+                [s.values for s in self.skySeries]).T
+            for ps, series in zip(ray_paths, irradiance):
+                self.pathRadIntensity[ps.userName] = (series * 1000).tolist()
         print("-----------------------\nNetwork Ready...\n-----------------------")
         print(time.time() - t0)
         t0 = time.time()
@@ -137,6 +139,13 @@ class EnergyAirflowCoupler(object):
     def _resolve_gain_value(self, raw_value, hoy, field_name, zone_name):
         if raw_value is None:
             raise ValueError(f'{zone_name}/{field_name}: missing resolved simulation parameter')
+        # Avoid serializing complete annual arrays for each hourly lookup.
+        if isinstance(raw_value, (tuple, list, np.ndarray)) and getattr(raw_value, 'ndim', 1) == 1 and len(raw_value) == 8760:
+            v = raw_value[hoy]
+            value = float('nan') if v is None else float(v)
+            if np.isfinite(value) or (np.isnan(value) and field_name in ('zone_h_temp','zone_c_temp')):
+                return value
+            raise ValueError(f'{zone_name}/{field_name}: invalid value at {hoy}')
         return float(self._gain_series(zone_name, field_name, raw_value)[hoy])
 
     def updateHeatLoad(self, hoy, energyDict: dict = None):
@@ -475,9 +484,13 @@ class EnergyAirflowCoupler(object):
         self.networkDict = networkDict
         return networkDict
 
-    def energyTask(self, energyDict: dict = None):
+    def energyTask(self, energyDict: dict = None, *, start_hour=0, hours=8760):
         """
         Run one thermal-energy analysis task.
+
+        start_hour and hours select the EnergyRunner window. The default is
+        annual. Hourly arrays start at start_hour, including the Energy air
+        temperature (°C). Energy components are electricity, kWh/m².
 
         Parameters
         ----------
@@ -530,13 +543,16 @@ class EnergyAirflowCoupler(object):
         
         energyDict = self.networkDict
         energyInput = self.reconstructEnergyInputs(energyDict)
-        e_data = EnergyRunner(
-            weather=self.weather,
-            energy_input=energyInput,
-            temporal_scale="hourly",
-            spatial_scale="zone",
-        ).run().data
-        return self._format_energy_result(energyInput, e_data)
+        energyInput = replace(energyInput, start_hour=start_hour, hours=hours)
+        native = EnergyRunner(weather=self.weather, energy_input=energyInput,
+                              temporal_scale="hourly", spatial_scale="zone").run()
+        self.runtime['energy_warnings'] = list(native.warnings)
+        result = self._format_energy_result(energyInput, native.data)
+        for i, z in enumerate(energyInput.zones):
+            result[z.zone_id].update(temperature_hourly=native.zone_temperature_c[i].tolist(),
+                                     start_hour=start_hour, cooling_cop=z.cooling_cop,
+                                     volume_m3=z.volume_m3)
+        return result
 
     @staticmethod
     def _fit_series(values, size):
@@ -548,6 +564,8 @@ class EnergyAirflowCoupler(object):
     def _format_energy_result(self, energyInput, e_data):
         zone_days = e_data.get("zone_days", [])
         zone_hours = e_data.get("zone_hours", [])
+        nhours = int(getattr(energyInput, 'hours', 8760))
+        ndays = (nhours + 23) // 24
         result = {}
         for i, z in enumerate(energyInput.zones):
             zone_name = z.zone_id
@@ -560,12 +578,12 @@ class EnergyAirflowCoupler(object):
                 }
                 for start in range(0, len(hours), 24)
             ]
-            heating = self._fit_series([float(d["heating"]) for d in days], 365)
-            cooling = self._fit_series([float(d["cooling"]) for d in days], 365)
-            lighting = self._fit_series([float(d["lighting"]) for d in days], 365)
-            heating_hourly = self._fit_series([float(h["heating"]) for h in hours], 8760)
-            cooling_hourly = self._fit_series([float(h["cooling"]) for h in hours], 8760)
-            lighting_hourly = self._fit_series([float(h["lighting"]) for h in hours], 8760)
+            heating = self._fit_series([float(d["heating"]) for d in days], ndays)
+            cooling = self._fit_series([float(d["cooling"]) for d in days], ndays)
+            lighting = self._fit_series([float(d["lighting"]) for d in days], ndays)
+            heating_hourly = self._fit_series([float(h["heating"]) for h in hours], nhours)
+            cooling_hourly = self._fit_series([float(h["cooling"]) for h in hours], nhours)
+            lighting_hourly = self._fit_series([float(h["lighting"]) for h in hours], nhours)
             result[zone_name] = {
                 "zone_area": zone_area,
                 "heating": heating,
@@ -685,6 +703,16 @@ class EnergyAirflowCoupler(object):
         """
         Coupled simulation between energy and comfort results.
 
+        opening_policy: interlocked (default), interior_only or concurrent.
+        At hourly resolution, the latter two estimate signed incremental
+        electricity from free-running path flows at controlled temperatures.
+        The interlock excludes every controlled opening incident to a cooling
+        zone from the load estimate. No policy feeds HVAC heat back into the
+        free-running state. ACH and Comfort remain natural ventilation diagnostics.
+        Include unscored history for startup; the first sample initializes the latch.
+        Set energy_window=True to use the requested period and native warmup,
+        otherwise the Energy reference covers the entire year.
+
         Parameters
         ----------
         start_hoy : int, default 5088
@@ -711,25 +739,32 @@ class EnergyAirflowCoupler(object):
               }
             }
         """
-        e_res = self.energyTask(energyDict=energyDict)
+        policy = kwargs.pop('opening_policy', 'interlocked')
+        if policy not in ('interlocked', 'interior_only', 'concurrent'):
+            raise ValueError('Unknown opening policy')
+        if policy != 'interlocked' and (timestep != 1 or mode == 'sequence' or earse_conditioned):
+            raise ValueError('Concurrent openings require hourly, path-resolved airflow')
+        window = kwargs.pop('energy_window', False)
+        options = dict(start_hour=int(start_hoy), hours=int(end_hoy-start_hoy+1)) if window else {}
+        e_res = self.energyTask(energyDict=energyDict, **options)
         legacy_w = kwargs.pop("w", None)
         if kwargs:
             raise TypeError(f"Unexpected keyword arguments: {', '.join(kwargs.keys())}")
         if legacy_w is not None:
             sigma = legacy_w
 
-        c_res = self.annualComfort(
-            energyDict=energyDict,
-            timestep=timestep,
-            iteration=iteration,
-            k=k,
-            sigma=sigma,
-            start_hoy=start_hoy,
-            end_hoy=end_hoy,
-            earse_conditioned=earse_conditioned,
-            mode=mode,
-            preheat=preheat,
-        )
+        thermal = self.networkDict.get('thermal', {})
+        if thermal.get('fixed_design', False):
+            self.runtime['fixed_series_signature'] = (
+                BalanceModel.input_signature(self.model, self.networkDict, thermal.get('parameters')),
+                json.dumps({k: v for k, v in thermal.items() if k != 'solar_w'}, sort_keys=True, default=str))
+        try:
+            c_res = self.annualComfort(
+                energyDict=energyDict, timestep=timestep, iteration=iteration, k=k, sigma=sigma,
+                start_hoy=start_hoy, end_hoy=end_hoy, earse_conditioned=earse_conditioned,
+                collect_openings=policy != 'interlocked', mode=mode, preheat=preheat)
+        finally:
+            self.runtime.pop('fixed_series_signature', None)
 
         step = int(timestep)
         if step <= 0:
@@ -745,15 +780,18 @@ class EnergyAirflowCoupler(object):
         hoys = list(range(st_hoy, ed_hoy + 1, step))
         period_end_exclusive = ed_hoy + 1
         n = len(hoys)
-        zone_by_name, zone_by_user = self._zone_lookup_maps()
-        zone_names = [zn for zn in c_res.keys() if zn in e_res]
+        _, zone_by_user = self._zone_lookup_maps()
+        # Energy indexes by space ID, comfort by the optional display name.
+        # A legacy name must not silently drop a conditioned space.
+        by_user = {uid: str(z.get('zone_name') or uid) for uid, z in zone_by_user.items()}
+        if (len(set(by_user.values())) != len(by_user)
+                or set(c_res) != set(by_user.values()) or set(e_res) != set(by_user)):
+            raise ValueError('Energy, comfort and airflow zone mappings differ or are ambiguous')
         result = {}
-        for zn in zone_names:
-            ez = e_res[zn]
+        for uid, zn in by_user.items():
+            ez = e_res[uid]
             cz = c_res[zn]
-            zone_dict = zone_by_name.get(zn)
-            if zone_dict is None:
-                zone_dict = zone_by_user.get(str(zn))
+            zone_dict = zone_by_user[uid]
             heating_s, cooling_s, lighting_s = [], [], []
             total_energy_s, total_energy_vent_s = [], []
             comfort_s = list(cz.get("Comfort", []))[:n]
@@ -773,12 +811,15 @@ class EnergyAirflowCoupler(object):
                 mech_s += [0.0] * (n - len(mech_s))
             comfort_hvac, occupancy, hvac_available = self._build_hvac_availability(
                 zone_dict, hoys, comfort_s)
+            offset = ez['start_hour']
+            energy_t = [float(ez['temperature_hourly'][h-offset]) for h in hoys]
             startup_load, startup_event = self._startup_cooling_schedule(
-                zone_dict, hoys, hvac_available, temp_s)
+                zone_dict, hoys, hvac_available, temp_s, energy_t,
+                volume=ez['volume_m3'], cop=ez['cooling_cop'])
             total_base_load_s = []
             for i, hoy in enumerate(hoys):
-                st = int(hoy)
-                ed = min(8760, period_end_exclusive, st + step)
+                st = int(hoy) - offset
+                ed = min(8760, period_end_exclusive, int(hoy) + step) - offset
                 h = self._window_mean(ez.get("heating_hourly", []), st, ed)
                 c = self._window_mean(ez.get("cooling_hourly", []), st, ed)
                 l = self._window_mean(ez.get("Lighting_hourly", []), st, ed)
@@ -802,6 +843,13 @@ class EnergyAirflowCoupler(object):
                 "total_energy_vent": total_energy_vent_s,
                 "startup_cooling_load": [float(v) for v in startup_load],
                 "startup_cooling_event": [bool(v) for v in startup_event],
+                "energy_temperature_c": energy_t,
+                "cooling_cop": float(ez['cooling_cop']),
+                "volume_m3": float(ez['volume_m3']),
+                "opening_cooling_load": [0.0] * n,
+                "opening_policy": policy,
+                "controlled_openings_closed": [bool(h and policy == 'interlocked')
+                                               for h in hvac_available],
                 "mechanical_vent_energy": mech_s,
                 "Temperature": temp_s,
                 "ACH": ach_s,
@@ -811,6 +859,24 @@ class EnergyAirflowCoupler(object):
                 "people_occupancy": occupancy,
                 "HVACavailability": hvac_available,
             }
+        if policy != 'interlocked':
+            for i, hoy in enumerate(hoys):
+                temperatures, active = {}, {}
+                for uid, name in by_user.items():
+                    r = result[name]
+                    setpoint = self._resolve_zone_series_value(zone_by_user[uid], hoy, 'zone_c_temp', np.nan)
+                    active[uid] = bool(r['HVACavailability'][i] and np.isfinite(setpoint)
+                                       and r['Temperature'][i] > setpoint)
+                    temperatures[uid] = setpoint if active[uid] else r['Temperature'][i]
+                rates = self._opening_sensible_w(self.runtime['opening_flows'][hoy], temperatures,
+                                                  active, self.weather.temperature[hoy], policy)
+                for uid, watts in rates.items():
+                    r = result[by_user[uid]]
+                    delta = watts / (1000 * r['zone_area'] * r['cooling_cop'])
+                    # A favourable flow may offset cooling but cannot generate electricity.
+                    correction = max(-r['cooling'][i], delta)
+                    r['opening_cooling_load'][i] = correction
+                    r['total_energy_vent'][i] += correction
         return result
 
     def _zone_lookup_maps(self):
@@ -840,19 +906,57 @@ class EnergyAirflowCoupler(object):
                                      and (np.isfinite(heat) or np.isfinite(cool))))
         return comfort_signal, occupancy, availability
 
-    def _startup_cooling_schedule(self, zone_dict, hoys, availability, temperatures):
+    @staticmethod
+    def _opening_sensible_w(paths, temperatures, active, outdoor_c, policy):
+        """Signed sensible gain from open glazing only, using frozen NV path flows."""
+        from ..airflow.parser import AIR_DENSITY
+        if policy not in ('interlocked', 'interior_only', 'concurrent'):
+            raise ValueError(f'Unknown opening policy {policy}')
+        watts = dict.fromkeys(temperatures, 0.0)
+        if policy == 'interlocked':
+            return watts
+        for p in paths:
+            if p['kind'] not in ('glazing', 'skylight') or p.get('is_mechanical'):
+                continue
+            a, b = p['from'], p['to']
+            if policy == 'interior_only' and 'ambient' in (a, b):
+                continue
+            for src, dst, key in ((a, b, 'forward_m3_h'), (b, a, 'reverse_m3_h')):
+                if dst == 'ambient' or not active[dst]:
+                    continue
+                m = float(p[key]) * AIR_DENSITY / 3600.
+                supply = outdoor_c if src == 'ambient' else temperatures[src]
+                if m < 0 or not np.isfinite([m, supply, temperatures[dst]]).all():
+                    raise ValueError('Invalid opening flow or temperature')
+                watts[dst] += 1006. * m * (supply - temperatures[dst])
+        return watts
+
+    def _startup_cooling_schedule(self, zone_dict, hoys, availability, temperatures,
+                                  energy_temperatures, *, volume, cop):
+        """Incremental air pull-down electricity, kWh/m² per cooling transition.
+
+        Temperatures are end-of-hour states. The first sample initializes
+        the latch, so include an unscored hour before the scoring window.
+        """
+        area = float(zone_dict['zone_area'])
+        if not np.isfinite([area, volume, cop]).all() or min(area, volume, cop) <= 0:
+            raise ValueError('Cooling requires positive area, air volume and COP')
+        if any(len(x) != len(hoys) for x in (temperatures, energy_temperatures, availability)):
+            raise ValueError('Unaligned startup inputs')
+        coefficient = 1.205 * 1006. * volume / (3.6e6 * area * cop)
         loads, events = [], []
         was_on = False
         for i, hoy in enumerate(hoys):
-            now_on = bool(availability[i]) if i < len(availability) else False
-            setpoint = self._resolve_zone_series_value(zone_dict, hoy, "zone_c_temp", float('nan'))
-            now_on = bool(now_on and np.isfinite(setpoint)
+            setpoint = self._resolve_zone_series_value(zone_dict, hoy, "zone_c_temp", float("nan"))
+            if not np.isfinite([temperatures[i], energy_temperatures[i]]).all():
+                raise ValueError(f'Non-finite temperature at {hoy}')
+            now_on = bool(availability[i] and np.isfinite(setpoint) and temperatures[i] > setpoint
                           and self._resolve_zone_series_value(zone_dict, hoy, "hvac_enabled") > 0)
-            startup = now_on and not was_on
-            temp = float(temperatures[i]) if i < len(temperatures) else np.nan
-            loads.append(0.0458 * max(temp - setpoint, 0.0)
-                         if startup and np.isfinite(temp) else 0.0)
-            events.append(bool(startup))
+            startup = i > 0 and now_on and not was_on
+            extra = (max(0., temperatures[i-1] - max(setpoint, energy_temperatures[i-1]))
+                     if startup else 0.)
+            loads.append(coefficient * extra)
+            events.append(startup)
             was_on = now_on
         return loads, events
 
@@ -1186,8 +1290,12 @@ class EnergyAirflowCoupler(object):
     def _solve_5r1c_hour(self, hoy, iteration, inf_p, settings, mode="ping-pong"):
         """Trial solve; the caller isolates files from the committed project."""
         balance = self.runtime.get("balance_model")
-        signature = (BalanceModel.input_signature(self.model, self.networkDict, settings.get('parameters')),
-                     json.dumps({k: v for k, v in settings.items() if k != 'solar_w'}, sort_keys=True, default=str))
+        # A fixed-design series updates weather, pressure and gains only.
+        # Standalone hours still revalidate user-edited model inputs.
+        signature = self.runtime.get('fixed_series_signature')
+        if signature is None:
+            signature = (BalanceModel.input_signature(self.model, self.networkDict, settings.get('parameters')),
+                         json.dumps({k: v for k, v in settings.items() if k != 'solar_w'}, sort_keys=True, default=str))
         if (balance is None or self.runtime.get("balance_network_id") != id(self.networkDict)
                 or self.runtime.get('balance_signature') != signature):
             balance = self.buildBalanceModel(parameters=settings.get("parameters"))
@@ -1243,6 +1351,12 @@ class EnergyAirflowCoupler(object):
         # an additional term, so SHGC is never applied twice.
         solar.update(settings.get("solar_w") or {})
         gains = balance.gains(hoy, internal=bool(settings.get('internal_gains', True)), solar_w=solar)
+        depth = int(coupling.get('anderson_depth', 0))
+        if not 0 <= depth <= 30:
+            raise ValueError('anderson_depth must be in [0, 30]')
+        history = deque(maxlen=depth + 1)
+        precise = bool(coupling.get('precise_steady', False))
+        steady = None
         previous_flow = None
         flow_residual = float("inf")
         candidate = committed
@@ -1266,11 +1380,19 @@ class EnergyAirflowCoupler(object):
                     runner_kwargs['timeout_seconds'] = min(300.0, max(0.001, budget - (tick - started)))
                 afn_start = time.perf_counter()
                 try:
-                    airflow_result = AirflowRunner(
-                        model=self.model, outdoor_temperature=self.runtime.get("outdoor_temperature", 25),
-                        heat_loads={z: 0.0 for z in balance.zone_ids}, max_iterations=1,
-                        flow_multiplier=1.0, paths=self.runtime["vent_paths"], thermal=False,
-                        indoor_temperature=indoor, network_dict=self.networkDict, **runner_kwargs).run()
+                    if precise and steady is not None:
+                        if budget is not None:
+                            steady.timeout_seconds = runner_kwargs['timeout_seconds']
+                        airflow_result = steady.repeat_steady(indoor, airflow_result)
+                    else:
+                        if precise:
+                            runner_kwargs['precise_steady'] = True
+                        steady = AirflowRunner(
+                            model=self.model, outdoor_temperature=self.runtime.get("outdoor_temperature", 25),
+                            heat_loads={z: 0.0 for z in balance.zone_ids}, max_iterations=1,
+                            flow_multiplier=1.0, paths=self.runtime["vent_paths"], thermal=False,
+                            indoor_temperature=indoor, network_dict=self.networkDict, **runner_kwargs)
+                        airflow_result = steady.run()
                 finally:
                     contam_seconds = time.perf_counter() - afn_start
                 if airflow_result.mass_flow_matrix_kg_s is None:
@@ -1313,7 +1435,22 @@ class EnergyAirflowCoupler(object):
                 exit_reason = 'converged'
                 break
             previous_flow = full_matrix.copy()
-            trial = (1.0 - relax) * trial + relax * candidate_t
+            # Damped Anderson mixing accelerates only the trial temperatures.
+            # Never extrapolate the committed mass state or bypass either residual.
+            residual = candidate_t - trial
+            proposed = trial + relax * residual
+            if depth:
+                history.append((trial.copy(), residual))
+                if len(history) > 1:
+                    xs, rs = map(np.array, zip(*history))
+                    dr = np.diff(rs, axis=0).T
+                    gamma = np.linalg.lstsq(dr, residual, rcond=1e-5)[0]
+                    accel = proposed - (np.diff(xs, axis=0).T + relax * dr) @ gamma
+                    if np.max(np.abs(accel - trial)) <= 3 * max(t_residual, t_tol):
+                        proposed = accel
+                    else:
+                        history.clear()
+            trial = proposed
         if not converged:
             if policy == 'error' or not tail:
                 raise RuntimeError(
@@ -1325,6 +1462,8 @@ class EnergyAirflowCoupler(object):
                 tuple(np.mean([getattr(item[0], field) for item in tail], axis=0))
                 for field in ('ta_c', 'ts_c', 'tm_c')))
             full_matrix = np.mean([item[1] for item in tail], axis=0)
+        if precise and not airflow_result.path_results:
+            airflow_result = replace(airflow_result, path_results=steady.steady_paths())
         candidate_t = np.asarray(candidate.ta_c, dtype=float)
         existing = {z.user_name: z for z in airflow_result.zones}
         diagnostics = {'hoy': int(hoy), 'mode': mode, 'contam_executed': True, 'converged': converged, 'exit_reason': exit_reason,
@@ -1555,7 +1694,9 @@ class EnergyAirflowCoupler(object):
         if (str(selected_network.get('thermal', {}).get('backend', 'legacy')).lower() == '5r1c'
                 and mode == 'sequence' and int(preheat) < 1):
             raise ValueError('5R1C sequence requires preheat >= 1')
+        collect_openings = kwargs.pop('collect_openings', False)
         self._ensure_runtime_workspace(reset=True)
+        self.runtime['opening_flows'] = {}
         if energyDict:
             self.networkDict = energyDict
         if int(timestep) <= 0:
@@ -1608,7 +1749,7 @@ class EnergyAirflowCoupler(object):
                 raise ValueError("5R1C yearly coupling requires consecutive hourly steps (timestep=1)")
         zone_users = [str(z.get("userName", k)) for k, z in base_network_for_hours.get("zones", {}).items()]
         user_to_zone_name = {
-            str(z.get("userName", k)): str(z.get("zone_name", z.get("userName", k)))
+            str(z.get("userName", k)): str(z.get("zone_name") or z.get("userName", k))
             for k, z in base_network_for_hours.get("zones", {}).items()
         }
         user_to_zone_area = {
@@ -1679,6 +1820,13 @@ class EnergyAirflowCoupler(object):
             else:
                 hour_temp, hour_ach = _extract_hour_result(zResultHoy)
 
+            if collect_openings:
+                paths = self.runtime['last_airflow_result'].path_results
+                if not paths and self.networkDict.get('paths'):
+                    raise ValueError(f'Missing opening flow records at {hoy}')
+                mechanical = {uid for uid, _ in self._mechanical_candidate_paths()}
+                self.runtime['opening_flows'][hoy] = tuple(
+                    p for p in paths if p['uid'] not in mechanical and p['kind'] in ('glazing', 'skylight'))
             comfort_now = {}
             out_t = float(weather_t[hi])
             ref_t = float(indoor_ref_t[hi])

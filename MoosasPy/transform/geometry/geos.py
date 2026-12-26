@@ -1884,7 +1884,18 @@ def splitOnZ(geoBase: shapely.Geometry, level: float, EPS: float = 1e-9) -> list
         geo_proj = shapely.polygons(uv_rings[0], [shapely.linearrings(coords) for coords in hole_coordinates])
     else:
         geo_proj = shapely.polygons(shapely.get_coordinates(uv_rings[0]))
-    geo_proj = shapely.set_precision(geo_proj, geom.POINT_PRECISION)
+    try:
+        geo_proj = shapely.set_precision(geo_proj, geom.POINT_PRECISION)
+    except shapely.errors.GEOSException:
+        if shapely.is_valid(geo_proj):
+            raise
+        # Repair invalid projected rings only when precision reduction fails.
+        repaired = shapely.make_valid(geo_proj)
+        geo_proj = shapely.union_all([
+            part for part in shapely.get_parts(repaired)
+            if shapely.get_dimensions(part) == 2
+        ])
+        geo_proj = shapely.set_precision(geo_proj, geom.POINT_PRECISION)
 
     uv_coordinates = shapely.get_coordinates(geo_proj)
     if len(uv_coordinates) == 0:

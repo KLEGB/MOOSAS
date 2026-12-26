@@ -845,7 +845,19 @@ class MoosasElement(object):
             faces = np.array(self.face).flatten()
         # print(self.face)
         # [print(faceNormal(face), self.normal) for face in faces]
-        return float(shapely.area(shapely.union_all([trans.toUV(face) for face in faces])))
+        projected_faces = [trans.toUV(face) for face in faces]
+        try:
+            union = shapely.union_all(projected_faces)
+        except shapely.errors.GEOSException:
+            if all(shapely.is_valid(face) for face in projected_faces):
+                raise
+            # Repair invalid projected rings only when their union fails.
+            projected_faces = [
+                face if shapely.is_valid(face) else shapely.make_valid(shapely.force_2d(face))
+                for face in projected_faces
+            ]
+            union = shapely.union_all(projected_faces)
+        return float(shapely.area(union))
 
     def faceUV(self, uniform=False) -> list[shapely.Geometry]:
         """

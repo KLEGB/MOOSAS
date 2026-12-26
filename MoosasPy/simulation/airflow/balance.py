@@ -271,7 +271,11 @@ class BalanceModel:
                         float(getattr(face, 'SHGC', 0)), bool(getattr(face, 'isOuter', False)),
                         getattr(face, 'settings', {}).get('thickness'),
                         getattr(face, 'settings', {}).get('volumetric_heat_capacity'))
-        payload = [spaces, sorted(surfaces.items()), zones, network.get('paths', {}),
+        # Hourly wind pressure is a boundary condition, not a new thermal
+        # model. Rebuilding on a weather change would discard all stored heat.
+        paths = {uid: {k: v for k, v in path.items() if k != 'pressure'}
+                 for uid, path in network.get('paths', {}).items()}
+        payload = [spaces, sorted(surfaces.items()), zones, paths,
                    parameters or {}, network.get('thermal', {})]
         return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -299,12 +303,12 @@ class BalanceModel:
     def _zone(cm, am, at, hem, hw, hve, source, g_row, neighbor, tm_prev, tout, gains, solar,
               h_ms_w_m2k, h_is_w_m2k, internal_gain_air_fraction, hvac=0.0):
         hms, his = h_ms_w_m2k * am, h_is_w_m2k * at
-        hb = hw + g_row.sum()
-        hve = max(hve, 1e-9)
+        hb = hw + g_row.sum(axis=-1)
+        hve = np.maximum(hve, 1e-9)
         h1 = 1 / (1 / hve + 1 / his)
         h2 = h1 + hb
-        h3 = 1 / (1 / max(h2, 1e-9) + 1 / hms)
-        boundary = hw * tout + float(g_row @ neighbor)
+        h3 = 1 / (1 / np.maximum(h2, 1e-9) + 1 / hms)
+        boundary = hw * tout + g_row @ neighbor
         phi_ia = internal_gain_air_fraction * gains + hvac
         shared = (1.0 - internal_gain_air_fraction) * gains + solar
         phi_m = am / at * shared
@@ -340,6 +344,29 @@ class BalanceModel:
         if int(hoy) != hoy or not 0 <= int(hoy) <= 8759:
             raise ValueError('hoy must be an integer in [0, 8759]')
         neighbor = np.asarray(state.ta_c, dtype=float)
+        conductance = ventilation.conductance_w_k
+        if not ideal_hvac and isinstance(ventilation, AirflowThermalBoundary):
+            # Same Picard iteration and stopping rule as the scalar HVAC path.
+            # Compute all free-running rooms in one call without repeated row sums.
+            hve = np.array([conductance[z] for z in self.zone_ids])
+            air = ventilation.cp_j_kgk * ventilation.mass_flow_kg_s[:, :-1].T
+            outside = air[:, -1] * outdoor_temperature_c
+            internal = np.array([float(gains[z].get('internal_w', 0)) for z in self.zone_ids])
+            solar = np.array([float(gains[z].get('solar_w', 0)) for z in self.zone_ids])
+            previous = np.asarray(state.tm_c, dtype=float)
+            for iteration in range(1, p.coupling_max_iterations + 1):
+                source = air[:, :-1] @ neighbor + outside
+                tm, ta, ts = self._zone(
+                    self.cm, self.am, self.at, self.hem, self.hw, hve, source,
+                    self.coupling, neighbor, previous, outdoor_temperature_c, internal, solar,
+                    p.mass_surface_heat_transfer_w_m2k, p.surface_air_heat_transfer_w_m2k,
+                    p.internal_gain_air_fraction)
+                if not np.isfinite([tm, ta, ts]).all():
+                    raise ValueError('5R1C produced non-finite temperatures')
+                if np.max(np.abs(ta - neighbor)) <= p.coupling_tolerance_c:
+                    return BalanceState(self.zone_ids, tuple(ta), tuple(ts), tuple(tm)), iteration
+                neighbor = 0.5 * (neighbor + ta)
+            raise RuntimeError('5R1C inter-zone iteration did not converge')
         for iteration in range(1, p.coupling_max_iterations + 1):
             source = (ventilation.source_w(outdoor_temperature_c, neighbor)
                       if isinstance(ventilation, AirflowThermalBoundary) else ventilation.source_w)
@@ -348,7 +375,7 @@ class BalanceModel:
                 q = gains[z]
                 args = (
                     self.cm[i], self.am[i], self.at[i], self.hem[i], self.hw[i],
-                    ventilation.conductance_w_k[z], source[z], self.coupling[i], neighbor,
+                    conductance[z], source[z], self.coupling[i], neighbor,
                     state.tm_c[i], outdoor_temperature_c, float(q.get('internal_w', 0)),
                     float(q.get('solar_w', 0)), p.mass_surface_heat_transfer_w_m2k,
                     p.surface_air_heat_transfer_w_m2k, p.internal_gain_air_fraction)

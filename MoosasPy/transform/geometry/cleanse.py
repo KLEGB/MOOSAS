@@ -1056,6 +1056,18 @@ def splitFaces(face: MoosasFace, edge: MoosasEdge) -> (MoosasFace, list[MoosasFa
                 outf.add_glazing(gls)
                 break
         else:
+            # The opaque split also discards fragments narrower than its 5 mm buffer.
+            opening = gls.force_2d()
+            if (
+                shapely.is_empty(shapely.buffer(opening, -0.005))
+                and all(
+                    shapely.area(shapely.intersection(opening, child.force_2d())) <= area_tolerance
+                    for child in [innerFace, *outerFace]
+                )
+            ):
+                model.skylightList.remove(gls)
+                gls.parentFace = None
+                continue
             raise TopologyError(splitFaces, "Split skylight has no covering parent face")
 
     return innerFace, outerFace
