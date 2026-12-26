@@ -107,13 +107,20 @@ class EnergyAirflowCoupler(object):
             origin = Vector(ps.position_x, ps.position_y, ps.position_z)
             thisRays = [Ray(origin, pos) for pos in self.skySeries[0].positions]
             rays += thisRays
-            fixMatrix.append(np.array([abs(Vector.dot(ps.geometry.normal, r.direction)) for r in thisRays]))
+            # Direct sky contributes only on the outward side of the glazing.
+            normal = Vector(ps.geometry.normal).unit()
+            outward = getattr(ps, 'orientation', None)
+            if outward is None:
+                outward = getattr(ps.geometry, 'orientation', None)
+            if outward is not None and Vector.dot(normal, outward) < 0:
+                normal = Vector(-normal.array)
+            fixMatrix.append(np.array([max(0.0, Vector.dot(normal, r.direction)) for r in thisRays]))
             ray_paths.append(ps)
         if ray_paths:
             rays = np.array(rays)
             geo_path = write_radiation_geometry(model)
             resRay = ray_test(rays, geo_path=geo_path)
-            resRay = np.array([1.0 if r is not None else 0 for r in resRay])
+            resRay = np.array([1.0 if r is None else 0 for r in resRay])
             resRay = resRay.reshape(len(ray_paths), int(len(resRay) / len(ray_paths)))
 
         if ray_paths:
@@ -788,6 +795,8 @@ class EnergyAirflowCoupler(object):
                 or set(c_res) != set(by_user.values()) or set(e_res) != set(by_user)):
             raise ValueError('Energy, comfort and airflow zone mappings differ or are ambiguous')
         result = {}
+        solved = self.runtime.get('ideal_cooling', {})
+        uncertain = self.runtime.get('uncertain_cooling', {})
         for uid, zn in by_user.items():
             ez = e_res[uid]
             cz = c_res[zn]
@@ -811,11 +820,17 @@ class EnergyAirflowCoupler(object):
                 mech_s += [0.0] * (n - len(mech_s))
             comfort_hvac, occupancy, hvac_available = self._build_hvac_availability(
                 zone_dict, hoys, comfort_s)
+            # Controlled air can be comfortable precisely because cooling is running.
+            calls = [uid in solved[h] if h in solved and uid not in uncertain.get(h, ()) else None
+                     for h in hoys] if solved else None
+            for i, call in enumerate(calls or ()):
+                if call and occupancy[i]:
+                    hvac_available[i] = True
             offset = ez['start_hour']
             energy_t = [float(ez['temperature_hourly'][h-offset]) for h in hoys]
             startup_load, startup_event = self._startup_cooling_schedule(
                 zone_dict, hoys, hvac_available, temp_s, energy_t,
-                volume=ez['volume_m3'], cop=ez['cooling_cop'])
+                volume=ez['volume_m3'], cop=ez['cooling_cop'], cooling_calls=calls)
             total_base_load_s = []
             for i, hoy in enumerate(hoys):
                 st = int(hoy) - offset
@@ -866,7 +881,7 @@ class EnergyAirflowCoupler(object):
                     r = result[name]
                     setpoint = self._resolve_zone_series_value(zone_by_user[uid], hoy, 'zone_c_temp', np.nan)
                     active[uid] = bool(r['HVACavailability'][i] and np.isfinite(setpoint)
-                                       and r['Temperature'][i] > setpoint)
+                                       and (uid in solved[hoy] if hoy in solved else r['Temperature'][i] > setpoint))
                     temperatures[uid] = setpoint if active[uid] else r['Temperature'][i]
                 rates = self._opening_sensible_w(self.runtime['opening_flows'][hoy], temperatures,
                                                   active, self.weather.temperature[hoy], policy)
@@ -932,7 +947,7 @@ class EnergyAirflowCoupler(object):
         return watts
 
     def _startup_cooling_schedule(self, zone_dict, hoys, availability, temperatures,
-                                  energy_temperatures, *, volume, cop):
+                                  energy_temperatures, *, volume, cop, cooling_calls=None):
         """Incremental air pull-down electricity, kWh/m² per cooling transition.
 
         Temperatures are end-of-hour states. The first sample initializes
@@ -950,14 +965,15 @@ class EnergyAirflowCoupler(object):
             setpoint = self._resolve_zone_series_value(zone_dict, hoy, "zone_c_temp", float("nan"))
             if not np.isfinite([temperatures[i], energy_temperatures[i]]).all():
                 raise ValueError(f'Non-finite temperature at {hoy}')
-            now_on = bool(availability[i] and np.isfinite(setpoint) and temperatures[i] > setpoint
+            demand = cooling_calls[i] if cooling_calls is not None else temperatures[i] > setpoint
+            now_on = bool(availability[i] and np.isfinite(setpoint) and demand
                           and self._resolve_zone_series_value(zone_dict, hoy, "hvac_enabled") > 0)
-            startup = i > 0 and now_on and not was_on
+            startup = i > 0 and now_on and was_on is False
             extra = (max(0., temperatures[i-1] - max(setpoint, energy_temperatures[i-1]))
                      if startup else 0.)
             loads.append(coefficient * extra)
             events.append(startup)
-            was_on = now_on
+            was_on = now_on if demand is not None else None
         return loads, events
 
     def revise(self, energyDict=None, model=None):
@@ -1461,6 +1477,12 @@ class EnergyAirflowCoupler(object):
             candidate = BalanceState(balance.zone_ids, *(
                 tuple(np.mean([getattr(item[0], field) for item in tail], axis=0))
                 for field in ('ta_c', 'ts_c', 'tm_c')))
+            # A temperature at the setpoint cannot distinguish cooling from no demand.
+            calls = [state.cooling_zones for state, _ in tail]
+            if all(call is not None for call in calls):
+                agreed = frozenset.intersection(*calls)
+                candidate = replace(candidate, cooling_zones=agreed,
+                                    uncertain_cooling=frozenset.union(*calls) - agreed)
             full_matrix = np.mean([item[1] for item in tail], axis=0)
         if precise and not airflow_result.path_results:
             airflow_result = replace(airflow_result, path_results=steady.steady_paths())
@@ -1697,6 +1719,8 @@ class EnergyAirflowCoupler(object):
         collect_openings = kwargs.pop('collect_openings', False)
         self._ensure_runtime_workspace(reset=True)
         self.runtime['opening_flows'] = {}
+        self.runtime['ideal_cooling'] = {}
+        self.runtime['uncertain_cooling'] = {}
         if energyDict:
             self.networkDict = energyDict
         if int(timestep) <= 0:
@@ -1820,6 +1844,12 @@ class EnergyAirflowCoupler(object):
             else:
                 hour_temp, hour_ach = _extract_hour_result(zResultHoy)
 
+            if thermal_backend == '5r1c':
+                state = self.runtime.get('balance_last_output_state')
+                if state is not None and state.cooling_zones is not None:
+                    self.runtime['ideal_cooling'][hoy] = state.cooling_zones
+                    if state.uncertain_cooling:
+                        self.runtime['uncertain_cooling'][hoy] = state.uncertain_cooling
             if collect_openings:
                 paths = self.runtime['last_airflow_result'].path_results
                 if not paths and self.networkDict.get('paths'):
