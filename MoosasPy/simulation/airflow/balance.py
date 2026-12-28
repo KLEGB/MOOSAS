@@ -41,6 +41,8 @@ class BalanceState:
     ta_c: tuple[float, ...]
     ts_c: tuple[float, ...]
     tm_c: tuple[float, ...]
+    cooling_zones: frozenset[str] | None = None  # None without a solved ideal HVAC step
+    uncertain_cooling: frozenset[str] = frozenset()  # tail trials disagree
 
 
 @dataclass(frozen=True)
@@ -371,6 +373,7 @@ class BalanceModel:
             source = (ventilation.source_w(outdoor_temperature_c, neighbor)
                       if isinstance(ventilation, AirflowThermalBoundary) else ventilation.source_w)
             tm, ta, ts = (np.empty(len(self.zone_ids)) for _ in range(3))
+            cooling = set()
             for z, i in self.index.items():
                 q = gains[z]
                 args = (
@@ -393,10 +396,13 @@ class BalanceModel:
                         if abs(probe[1] - ta[i]) < 1e-12:
                             raise ValueError(f'Degenerate ideal HVAC response in zone {z}')
                         required = 10.0 * self.area[i] * (setpoint - ta[i]) / (probe[1] - ta[i])
+                        if required < -1e-6:  # W, ignore round-off at the setpoint
+                            cooling.add(z)
                         tm[i], ta[i], ts[i] = self._zone(*args, required)
             if not np.isfinite([tm, ta, ts]).all():
                 raise ValueError('5R1C produced non-finite temperatures')
             if np.max(np.abs(ta - neighbor)) <= p.coupling_tolerance_c:
-                return BalanceState(self.zone_ids, tuple(ta), tuple(ts), tuple(tm)), iteration
+                calls = frozenset(cooling) if ideal_hvac else None
+                return BalanceState(self.zone_ids, tuple(ta), tuple(ts), tuple(tm), calls), iteration
             neighbor = 0.5 * neighbor + 0.5 * ta
         raise RuntimeError('5R1C inter-zone iteration did not converge')
