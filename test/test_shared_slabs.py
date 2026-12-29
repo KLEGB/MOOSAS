@@ -9,11 +9,20 @@ from MoosasPy.model.building_templates import apply_building_template
 from MoosasPy.simulation.airflow.balance import BalanceModel, VentilationBoundary
 
 
+class _Slab(SimpleNamespace):
+    reads = 0
+
+    @property
+    def area(self):
+        self.reads += 1
+        return self.force_2d().area
+
+
 def _balance(below, above=(), *, opening=None, selected=None):
     # Room intervals along a 10 m by 1 m slab, U = 2 W/(m² K), C = 360 kJ/(m² K).
-    slab = SimpleNamespace(Uid="slab", U_Value=2., area=10., normal=(0, 0, 1),
-                           settings=dict(thickness=.2, volumetric_heat_capacity=1.8e6),
-                           force_2d=lambda: box(0, 0, 10, 1), glazingElement=[])
+    slab = _Slab(Uid="slab", U_Value=2., normal=(0, 0, 1),
+                 settings=dict(thickness=.2, volumetric_heat_capacity=1.8e6),
+                 force_2d=lambda: box(0, 0, 10, 1), glazingElement=[])
     if opening is not None:
         slab.glazingElement.append(SimpleNamespace(
             Uid="opening", U_Value=3., area=2., category=opening, SHGC=.5, force_2d=lambda: box(1, 0, 3, 1)))
@@ -82,3 +91,13 @@ def test_one_to_one_slab_keeps_full_contact():
     assert_allclose(b.coupling, [[0, 20], [20, 0]])
     assert_allclose(b.hem, 0)
     assert_allclose(b.cm, [3600000, 3600000])
+
+
+def test_face_area_is_reused_only_within_one_build():
+    b = _balance([(0, 10)], [(0, 10)])
+    slab = b.model.spaceList[0].getAllFaces(to_dict=True)["MoosasCeiling"][0]
+    assert slab.reads == 1
+    slab.force_2d = lambda: box(0, 0, 8, 1)
+    rebuilt = BalanceModel.from_model(b.model, b.network_dict)
+    assert slab.reads == 2
+    assert rebuilt.coupling[0, 1] == 16

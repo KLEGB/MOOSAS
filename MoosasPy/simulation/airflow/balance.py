@@ -226,23 +226,32 @@ class BalanceModel:
         self.hw = np.zeros(n)
         self.solar_area = np.zeros(n)
         self.coupling = np.zeros((n, n))
+        # Project each face once per build, without persisting geometry-dependent values.
+        areas = {}
+
+        def gross_area(face):
+            if (key := id(face)) not in areas:
+                areas[key] = max(0.0, float(face.area))
+            return areas[key]
+
+        def opaque_area(face):
+            return max(0.0, gross_area(face) - sum(gross_area(g) for g in getattr(face, 'glazingElement', ())))
+
         surfaces = {}
         groups_by_zone = {name: space.getAllFaces(to_dict=True) for name, space in spaces.items()}
         split, patches = _shared_slabs(spaces, groups_by_zone, self.index.keys())
         for name, groups in groups_by_zone.items():
             zone_index = self.index.get(name)
             if zone_index is not None:
-                walls = list(groups.get('MoosasWall', ()))
                 # ISO 13790 effective mass area requested for Moosas: gross
                 # wall area plus the room's net floor area.
-                self.am[zone_index] = sum(max(0.0, float(face.area)) for face in walls) + self.area[zone_index]
+                self.am[zone_index] = sum(map(gross_area, groups.get('MoosasWall', ()))) + self.area[zone_index]
                 for role in ('MoosasWall', 'MoosasFloor', 'MoosasCeiling', 'InternalMass'):
                     for face in groups.get(role, ()):
                         if face.Uid not in split:
-                            self._add_mass(zone_index, face, self._opaque_net_area(face))
+                            self._add_mass(zone_index, face, opaque_area(face))
                 for role in ('MoosasGlazing', 'MoosasSkylight'):
-                    self.at[zone_index] += sum(max(0.0, float(face.area))
-                                               for face in groups.get(role, ()) if face.Uid not in split)
+                    self.at[zone_index] += sum(gross_area(f) for f in groups.get(role, ()) if f.Uid not in split)
             for role in ('MoosasWall', 'MoosasFloor', 'MoosasCeiling', 'MoosasGlazing', 'MoosasSkylight'):
                 for face in groups.get(role, ()):
                     if face.Uid in split:
@@ -259,7 +268,7 @@ class BalanceModel:
             is_window = item['role'] in ('MoosasGlazing', 'MoosasSkylight') and getattr(face, 'category', 0) != 2
             area = item.get('area')
             if area is None:
-                area = max(0.0, float(face.area)) if is_window else self._opaque_net_area(face)
+                area = gross_area(face) if is_window else opaque_area(face)
             else:
                 for name in selected:
                     if is_window:
@@ -288,7 +297,6 @@ class BalanceModel:
                        if self.cm[i] <= 0 or self.am[i] <= 0 or self.at[i] <= 0]
             raise ValueError('5R1C requires positive actual thermal areas and capacities: ' + ', '.join(invalid))
         self.programs = {}
-        self.model = model
         from ...model.building_templates import space_template, resolve_zone_settings
         for key, zone in network_dict.get('zones', {}).items():
             name = str(zone.get('userName', key))
@@ -312,14 +320,6 @@ class BalanceModel:
         except (TypeError, ValueError):
             return float(default)
         return value if isfinite(value) and value > 0 else float(default)
-
-    @staticmethod
-    def _opaque_net_area(element):
-        """Area of an opaque interior face excluding transparent sub-elements."""
-        gross = max(0.0, float(element.area))
-        openings = sum(max(0.0, float(opening.area))
-                       for opening in getattr(element, 'glazingElement', ()))
-        return max(0.0, gross - openings)
 
     @staticmethod
     def input_signature(model, network, parameters=None):
