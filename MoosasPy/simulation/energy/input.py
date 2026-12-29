@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
-from functools import lru_cache
 from hashlib import sha256
 import json
 import math
@@ -16,6 +15,7 @@ from ...model.building_templates import (
     space_template, resolve_zone_settings, readonly, expand_schedule,
 )
 from ...transform.geometry.geos import Projection, Vector
+from .._surfaces import _room_region, partition_adjacency
 from ..contracts import OCCUPANT_SENSIBLE_HEAT_W
 
 
@@ -341,13 +341,6 @@ def _ground_parts(geometry, projection, ground):
     return (('ground', below), ('outdoors', shapely.difference(geometry, below)))
 
 
-@lru_cache(maxsize=512)
-def _room_region(geometry):
-    """Regularize area only; touching legacy holes leave nonphysical linework."""
-    from ...transform.geometry.polygon import planar_surface
-    return planar_surface(geometry)
-
-
 def _height_band(footprint, projection, lo, hi):
     """Clip a UV surface to world Z limits, retaining its original holes."""
     x0,y0,x1,y1=footprint.bounds
@@ -433,35 +426,16 @@ def _adjacency_parts(space, owner_ids, spaces, footprint, projection, normal, ce
         return []
     if footprint.area-own.area<1e-5:
         own=footprint
-    shared=[]
-    covered=shapely.GeometryCollection()
-    for owner in sorted(owner_ids-{str(space.id)}):
-        if owner not in spaces:
-            raise ValueError(f'{space.id}: unknown boundary owner {owner}')
-        from ...transform.geometry.polygon import planar_surface
-        region=planar_surface(_owner_extent(spaces[owner],projection,normal,center,own,height_bounds=height_bounds))
-        if region.area<=1e-7:
-            continue
-        overlap = shapely.intersection(covered,region) if not covered.is_empty else covered
-        # _owner_extent buffers each footprint by 1 micrometre to retain
-        # boundary-coincident cuts. Adjacent owners therefore share a thin
-        # numerical strip, with area proportional to their perimeter.
-        # Reject real overlap, but remove this bounded strip exactly once.
-        buffer_area_tolerance = 1e-6*(region.length+covered.length)+1e-10
-        if overlap.area>max(1e-5,buffer_area_tolerance):
-            raise ValueError(f'{space.id}: overlapping boundary owners need disjoint source geometry')
-        if overlap.area:
-            region=shapely.difference(region,covered)
-        if region.area<=1e-7:
-            continue
-        if covered.is_empty and own.area-region.area<1e-5:
-            region=own
-        shared.append(('adiabatic',region,{str(space.id),owner}))
-        covered=shapely.union(covered,region)
-    remainder=shapely.difference(own,covered)
-    if remainder.area>1e-5:
-        shared.append((None,remainder,{str(space.id)}))
-    return shared
+
+    def neighbors():
+        for owner in sorted(owner_ids-{str(space.id)}):
+            if owner not in spaces:
+                raise ValueError(f'{space.id}: unknown boundary owner {owner}')
+            yield owner, _owner_extent(spaces[owner],projection,normal,center,own,height_bounds=height_bounds)
+
+    zone_id = str(space.id)
+    return [(None, patch, {zone_id}) if other is None else ('adiabatic', patch, {zone_id, other})
+            for other, patch in partition_adjacency(zone_id, own, neighbors())]
 
 
 def _construct_surface(element, zone, role, boundary, area, normal, owners, settings, defaults, suffix, partition_side=None,

@@ -6,12 +6,14 @@ and CONTAM airflow matrices kg/s with the outdoor node last.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import combinations
+from itertools import chain, combinations
 from math import isfinite
 
 import numpy as np
+import shapely
 
 from ...utils.constant import afn
+from .._surfaces import _room_region, partition_adjacency
 from ..contracts import OCCUPANT_SENSIBLE_HEAT_W
 
 
@@ -144,6 +146,58 @@ class AirflowThermalBoundary:
         return {z: float(self.mass_flow_kg_s[i].sum() * afn.TIME_STEP_SECONDS / rho_kg_m3) for i, z in enumerate(self.zone_ids)}
 
 
+def _shared_slabs(spaces, groups, selected):
+    """Replace whole-face accounting only when several rooms share one side."""
+    slabs = {}
+    for name, faces in groups.items():
+        for side in ('MoosasFloor', 'MoosasCeiling'):
+            for face in faces.get(side, ()):
+                _, sides = slabs.setdefault(face.Uid, (face, {}))
+                sides[name] = side
+
+    split, patches = set(), []
+    for slab, sides in slabs.values():
+        # Preserve the ordinary single-owner and one-to-one paths.
+        if len(sides) == len(set(sides.values())) or selected.isdisjoint(sides):
+            continue
+        if abs(slab.normal[2]) < 1 - 1e-6:
+            continue
+        split.add(slab.Uid)
+        split.update(g.Uid for g in slab.glazingElement)
+        patches.extend(_slab_patches(slab, sides, spaces))
+    return split, patches
+
+
+def _slab_patches(slab, sides, spaces):
+    """Split each horizontal patch once, first by the rooms below, then above."""
+    rooms = {z: _room_region(spaces[z].force_2d()) for z in sides}
+
+    def parts(region, side):
+        owners = ((z, region.intersection(rooms[z])) for z in sides if sides[z] == side)
+        return partition_adjacency(slab.Uid, region, owners)
+
+    opaque = _room_region(slab.force_2d())
+    openings = []
+    if slab.glazingElement:
+        outline = shapely.union_all([shapely.Polygon(p.exterior) for p in shapely.get_parts(opaque)])
+        for glass in slab.glazingElement:
+            opening = outline.intersection(_room_region(glass.force_2d()))
+            opaque = opaque.difference(opening)
+            if glass.category != 2:  # Air openings have no glazing.
+                openings.append((glass, opening))
+
+    for element, region in [(slab, opaque), *openings]:
+        for below, lower in parts(region, 'MoosasCeiling'):
+            for above, patch in parts(lower, 'MoosasFloor'):
+                # Keep both owners even if only one is simulated. A covered
+                # patch must not become exterior when the other room is omitted.
+                owners = {z for z in (below, above) if z is not None}
+                role = 'MoosasCeiling' if below is not None else 'MoosasFloor'
+                if element is not slab:
+                    role = 'MoosasSkylight'
+                yield dict(face=element, owners=owners, role=role, area=patch.area)
+
+
 class BalanceModel:
     """Model-driven 5R1C adapter. It does not read RDF or mutate the model."""
 
@@ -173,8 +227,9 @@ class BalanceModel:
         self.solar_area = np.zeros(n)
         self.coupling = np.zeros((n, n))
         surfaces = {}
-        for name, space in spaces.items():
-            groups = space.getAllFaces(to_dict=True)
+        groups_by_zone = {name: space.getAllFaces(to_dict=True) for name, space in spaces.items()}
+        split, patches = _shared_slabs(spaces, groups_by_zone, self.index.keys())
+        for name, groups in groups_by_zone.items():
             zone_index = self.index.get(name)
             if zone_index is not None:
                 walls = list(groups.get('MoosasWall', ()))
@@ -183,26 +238,34 @@ class BalanceModel:
                 self.am[zone_index] = sum(max(0.0, float(face.area)) for face in walls) + self.area[zone_index]
                 for role in ('MoosasWall', 'MoosasFloor', 'MoosasCeiling', 'InternalMass'):
                     for face in groups.get(role, ()):
-                        net_area = self._opaque_net_area(face)
-                        self.cm[zone_index] += net_area * self._element_float(
-                            face, 'thickness', 0.2) * self._element_float(
-                            face, 'volumetric_heat_capacity', 2116000.0)
-                        self.at[zone_index] += net_area
+                        if face.Uid not in split:
+                            self._add_mass(zone_index, face, self._opaque_net_area(face))
                 for role in ('MoosasGlazing', 'MoosasSkylight'):
-                    self.at[zone_index] += sum(max(0.0, float(face.area)) for face in groups.get(role, ()))
+                    self.at[zone_index] += sum(max(0.0, float(face.area))
+                                               for face in groups.get(role, ()) if face.Uid not in split)
             for role in ('MoosasWall', 'MoosasFloor', 'MoosasCeiling', 'MoosasGlazing', 'MoosasSkylight'):
                 for face in groups.get(role, ()):
+                    if face.Uid in split:
+                        continue
                     uid = str(face.Uid)
                     record = surfaces.setdefault(uid, {'face': face, 'owners': set(), 'role': role})
                     record['owners'].add(name)
         self.diagnostics = []
-        for item in surfaces.values():
+        for item in chain(surfaces.values(), patches):
             face, owners = item['face'], item['owners']
             selected = sorted(owners.intersection(self.index))
             if not selected:
                 continue
             is_window = item['role'] in ('MoosasGlazing', 'MoosasSkylight') and getattr(face, 'category', 0) != 2
-            area = (max(0.0, float(face.area)) if is_window else self._opaque_net_area(face))
+            area = item.get('area')
+            if area is None:
+                area = max(0.0, float(face.area)) if is_window else self._opaque_net_area(face)
+            else:
+                for name in selected:
+                    if is_window:
+                        self.at[self.index[name]] += area
+                    else:
+                        self._add_mass(self.index[name], face, area)
             u = max(0.0, float(face.U_Value))
             ua = area * u
             if len(owners) > 1:
@@ -236,6 +299,11 @@ class BalanceModel:
         self.gain_resolver = gain_resolver
         self.prj_order = tuple(p for p, _ in mapping)
         return self
+
+    def _add_mass(self, i, face, area):
+        self.cm[i] += area * self._element_float(face, 'thickness', 0.2) * self._element_float(
+            face, 'volumetric_heat_capacity', 2116000.0)
+        self.at[i] += area
 
     @staticmethod
     def _element_float(element, key, default):
