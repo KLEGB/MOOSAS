@@ -126,6 +126,7 @@ class AirflowRunner(Runner):
         alpha=0.22,
         network_dict=None,
         precise_steady=False,
+        mass_flow_absolute_tolerance=None,
     ):
         super().__init__(timeout_seconds=timeout_seconds, engine=engine)
         if int(max_iterations) <= 0:
@@ -150,6 +151,11 @@ class AirflowRunner(Runner):
         self.alpha = float(alpha)
         self.network_dict = network_dict
         self.precise_steady = bool(precise_steady)
+        self.mass_flow_absolute_tolerance = (None if mass_flow_absolute_tolerance is None
+                                             else float(mass_flow_absolute_tolerance))
+        if self.mass_flow_absolute_tolerance is not None and (
+                not np.isfinite(self.mass_flow_absolute_tolerance) or self.mass_flow_absolute_tolerance <= 0):
+            raise ValueError("mass_flow_absolute_tolerance must be positive and finite")
         self._steady_geometry = None
         if not np.isfinite(self.wind_speed) or self.wind_speed < 0:
             raise ValueError("wind_speed must be finite and non-negative")
@@ -335,14 +341,19 @@ class AirflowRunner(Runner):
         return tuple(_path_results(project, paths, zones))
 
     def _run_project(self, project_file):
-        if self.precise_steady:
+        if self.precise_steady or self.mass_flow_absolute_tolerance is not None:
             # Keep full precision for buoyancy iteration and the mass balance check.
             from pathlib import Path
             p = Path(project_file)
             lines = p.read_text().splitlines(keepends=True)
             index = next(i for i, s in enumerate(lines) if s.startswith('!sim_af afcalc')) + 1
             fields = lines[index].split()
-            fields[2:5] = ['200', '1e-9', '1e-10']
+            if self.precise_steady:
+                fields[2:5] = ['200', '1e-9', '1e-10']
+            if self.mass_flow_absolute_tolerance is not None:
+                # Keep a stricter caller-supplied tolerance; do not relax a
+                # validated steady solve merely to pass the thermal check.
+                fields[4] = str(min(float(fields[4]), self.mass_flow_absolute_tolerance))
             lines[index] = ' '.join(fields) + '\n'
             p.write_text(''.join(lines))
         contam_exe = self.contam_exe or self.paths.contamx

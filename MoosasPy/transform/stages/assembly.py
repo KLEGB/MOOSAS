@@ -64,6 +64,18 @@ def _horizontal_face_indices(model: MoosasModel, level) -> list[int]:
         if abs(float(model.faceList[index].normal[2])) >= 0.99
     ]
 
+def _matching_inclined_face(model: MoosasModel, level, footprint):
+    """Find a real inclined slab covering exactly one room's plan."""
+    for index in searchBy("level", level, model.faceList):
+        face = model.faceList[index]
+        if geom.HORIZONTAL_ANGLE_THRESHOLD <= abs(float(face.normal[2])) < 0.99:
+            difference = shapely.symmetric_difference(
+                footprint, face.force_2d(), grid_size=geom.POINT_PRECISION
+            )
+            if shapely.area(difference) <= geom.AREA_PRECISION:
+                return face
+    return None
+
 
 def order_connected_walls(walls: list) -> list | None:
     """Order walls into one closed 2D ring without changing their geometry."""
@@ -270,6 +282,11 @@ def pack_model(model: MoosasModel, solve_overlap: bool) -> MoosasModel:
                         covered = shapely.union_all([covered, region])
                         shadow_area += new_area
                         matched_faces.append(model.faceList[face_index])
+                if not matched_faces:
+                    inclined = _matching_inclined_face(model, level, footprints[model.edgeList[edge_index]])
+                    if inclined is not None:
+                        matched_faces.append(inclined)
+                        shadow_area = footprints[model.edgeList[edge_index]].area
                 floor = MoosasFloor(matched_faces)
                 if solve_overlap and shadow_area < footprints[model.edgeList[edge_index]].area - geom.POINT_PRECISION ** 2:
                     floor = cap_floor_simple(footprints[model.edgeList[edge_index]], level, model, floor)
@@ -325,6 +342,10 @@ def pack_model(model: MoosasModel, solve_overlap: bool) -> MoosasModel:
                         covered = shapely.union_all([covered, region])
                         shadow_area += new_area
                         matched_faces.append(model.faceList[face_index])
+                if not matched_faces:
+                    inclined = _matching_inclined_face(model, top_level, edge_projection)
+                    if inclined is not None:
+                        matched_faces.append(inclined)
                 if matched_faces:
                     ceiling = MoosasFloor(matched_faces)
                     topology[edge_index]["ceiling"] = ceiling

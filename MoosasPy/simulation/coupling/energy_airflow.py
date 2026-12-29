@@ -1391,7 +1391,9 @@ class EnergyAirflowCoupler(object):
             t_residual = float('inf')
             try:
                 indoor = dict(zip(balance.zone_ids, trial))
-                runner_kwargs = {}
+                runner_kwargs = {
+                    'mass_flow_absolute_tolerance': coupling.get('mass_flow_absolute_tolerance', 1e-8),
+                }
                 if budget is not None:
                     runner_kwargs['timeout_seconds'] = min(300.0, max(0.001, budget - (tick - started)))
                 afn_start = time.perf_counter()
@@ -1488,7 +1490,8 @@ class EnergyAirflowCoupler(object):
             airflow_result = replace(airflow_result, path_results=steady.steady_paths())
         candidate_t = np.asarray(candidate.ta_c, dtype=float)
         existing = {z.user_name: z for z in airflow_result.zones}
-        diagnostics = {'hoy': int(hoy), 'mode': mode, 'contam_executed': True, 'converged': converged, 'exit_reason': exit_reason,
+        diagnostics = {'hoy': int(hoy), 'mode': mode, 'contam_executed': True, 'converged': converged, 'accepted': True,
+                       'exit_reason': exit_reason,
                        'iterations': self.runtime['coupling_last_iteration'], 'iteration_limit': max_coupling,
                        'tail_samples': 0 if converged else len(tail), 'policy': policy,
                        'temperature_residual_c': t_residual,

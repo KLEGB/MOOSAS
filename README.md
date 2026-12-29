@@ -130,3 +130,49 @@ University.
 For collaboration: linbr@tsinghua.edu.cn
 
 For technical questions: junx026@gmail.com, liyihui23@mails.tsinghua.edu.cn
+
+
+### CONTAM–5R1C coupling modes
+
+For `EnergyAirflowCoupler`, select the 5R1C backend with
+`coupler.networkDict.setdefault("thermal", {})["backend"] = "5r1c"`.
+`annualComfort(mode=..., preheat=1, timestep=1, iteration=3, ...)` supports:
+
+| mode | Initial thermal state each hour | Mass flow | Advances state across hours |
+|---|---|---|---|
+| `ping-pong` | Previous committed state | CONTAM/5R1C alternating iterations | Yes |
+| `sequence` | Previous committed state | Fixed preheat directional kg/s matrix | Yes |
+| `onions` | Fixed preheat state | CONTAM/5R1C alternating iterations | No |
+
+Preheat always runs full coupling at the first maximum-gain hour within the
+requested interval, advancing from the preceding accepted preheat state.
+Sequence requires at least one preheat round; the other modes allow zero,
+starting from configured initial temperatures. All within-hour thermal
+candidates advance one time step from the same initial Ta/Ts/Tm; they never
+accumulate multiple time steps during convergence iterations.
+
+Sequence freezes mass flow, not heat exchange: current outdoor temperature,
+gains and interzone temperature differences remain active. Its result reports
+zero CONTAM iterations/commands and diagnostics identify `contam_executed=false`.
+The preheat matrix is copied read-only; hourly project files are separate copies.
+
+The existing `iteration` cap, `thermal.coupling.max_iterations`, relaxation,
+convergence tolerances, time budget and tail-mean/error exit policy still apply
+to coupled modes. Accepted tail means remain marked `converged=false`.
+State/snapshot/result references roll back on failed solving or output writes.
+Every annual run resets its session; physical/network/configuration changes
+invalidate the previous reference. Standalone `ventilationTask` requires a
+valid preheat reference for sequence; ping-pong and onions can initialize a new
+session from configured initial temperatures.
+
+5R1C personnel sensible heat may be set independently, without changing the
+shared occupant heat constant or the other energy backend:
+
+```python
+thermal = coupler.networkDict.setdefault("thermal", {})
+thermal["backend"] = "5r1c"
+thermal.setdefault("parameters", {})["occupant_sensible_heat_w"] = 120.0
+```
+
+The default remains 75 W/person. Building-specific material/solar multipliers
+and per-room equipment/opening calibration are not embedded in these modes.

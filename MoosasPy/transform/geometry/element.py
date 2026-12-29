@@ -1673,6 +1673,13 @@ class MoosasWall(MoosasElement):
             2D points (with Z-coordinate filtered) at specified precision.
         """
         pointlist = shapely.get_coordinates(self.face, include_z=True)
+        # A floor-reaching glazing can form part of the actual wall boundary
+        # even where the opaque wall only contains a lintel.
+        normal = self.normal
+        for glazing in self.glazingElement:
+            vertices = shapely.get_coordinates(glazing.face, include_z=True)
+            if np.max(np.abs((vertices - pointlist[0]) @ normal)) <= geom.POINT_PRECISION:
+                pointlist = np.vstack((pointlist, vertices))
         bottom = np.min(pointlist[:, 2])
         above = np.max(pointlist[:, 2])
         self.__botProjection = []
@@ -1683,6 +1690,18 @@ class MoosasWall(MoosasElement):
         for _point in pointlist:
             if np.abs(_point[2] - above) < geom.POINT_PRECISION:
                 self.__topProjection.append(shapely.set_precision(shapely.points(_point), geom.POINT_PRECISION))
+        # A vertical panel with a sloping edge (e.g. glazing on a ramp)
+        # may have only one lowest vertex. Its plan trace is still a line.
+        if abs(normal[2]) < 1e-6:
+            projected = shapely.set_precision(shapely.points(pointlist[:, :2]), geom.POINT_PRECISION)
+            if len(np.unique(shapely.get_coordinates(self.__botProjection), axis=0)) < 2:
+                self.__botProjection = list(projected)
+            if len(np.unique(shapely.get_coordinates(self.__topProjection), axis=0)) < 2:
+                self.__topProjection = list(projected)
+
+    def add_glazing(self, glazingObject):
+        super().add_glazing(glazingObject)
+        self.prepareProjection()
 
     # conceptual method in the based class
     def force_2d(self, top=False, region=False) -> shapely.Geometry | None:

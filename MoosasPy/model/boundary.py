@@ -272,7 +272,7 @@ class MoosasEdge:
             for wall, factor in zip(self.wall, self.FactorOfWall):
                 wall.orientation = factor
                 for glazing in wall.glazingElement:
-                    glazing.orientation = factor
+                    glazing.orientation = self._glazing_orientation(glazing, factor)
         else:
             self.prepareBoundary()
         self.internalMass: list[MoosasElement] = []
@@ -322,7 +322,31 @@ class MoosasEdge:
         for _wall, _factor in zip(self.wall, self.FactorOfWall):
             _wall.orientation = _factor
             for gls in _wall.glazingElement:
-                gls.orientation = _factor
+                gls.orientation = self._glazing_orientation(gls, _factor)
+
+    def _glazing_orientation(self, glazing, wall_orientation):
+        """Orient the actual glazing plane towards the exterior of this room."""
+        normal = np.asarray(glazing.normal, dtype=float)
+        outward = np.asarray(wall_orientation.array, dtype=float)
+        horizontal = np.linalg.norm(normal[:2])
+        wall_horizontal = np.linalg.norm(outward[:2])
+        if horizontal == 0 or wall_horizontal == 0:
+            return Vector(normal)
+
+        alignment = np.dot(normal[:2], outward[:2]) / (horizontal * wall_horizontal)
+        if abs(alignment) < 1e-6:
+            # A glazing fragment at a corner can be perpendicular to its
+            # associated wall. Use its own plane and the room's interior side.
+            center = np.asarray(glazing.getWeightCenter(), dtype=float)[:2]
+            direction = normal[:2] / horizontal
+            for distance in (0.001, 0.01, 0.05, 0.2):
+                inside_minus = shapely.contains_xy(self.__botBound, *(center - direction * distance))
+                inside_plus = shapely.contains_xy(self.__botBound, *(center + direction * distance))
+                if inside_minus != inside_plus:
+                    return Vector(-normal if inside_plus else normal)
+            interior = self.__botBound.representative_point()
+            alignment = np.dot(direction, center - np.array([interior.x, interior.y]))
+        return Vector(-normal if alignment < 0 else normal)
 
     @classmethod
     def fromDict(cls, floorDict, model):

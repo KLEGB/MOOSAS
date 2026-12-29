@@ -38,16 +38,42 @@ def _calculate_orientation(normal) -> int:
     if Vector.parallel(normal,[0,0,1]):
         return 0
     normal = normal.array
-    """calculate facade orientation by its factor"""
-    orientation = np.arccos((-1) * (normal[0]) / np.sqrt((normal[0]) ** 2 + (normal[1]) ** 2)) * 180 / np.pi
-    if normal[1] > 0:
-        orientation = 360 - orientation
-    if orientation == 360:
-        orientation = 0
-    return orientation
+    return float(np.degrees(np.arctan2(-normal[1], -normal[0])) % 360)
 
 
-def pressureInput(windVector: Vector, glazing: MoosasGlazing, *, model_bounds=None):
+def verified_facade_orientation(glazing: MoosasGlazing, room) -> Vector:
+    """Verify a glazing's outward orientation against its owning room footprint.
+
+    An inclined wall's window center does not necessarily project onto the
+    floor boundary. Translate it along the wall plane to the wall's base.
+    Small geometry offsets are accepted up to five centimetres; a remote
+    opening assigned to the wrong room still fails verification.
+    """
+    normal = np.asarray(glazing.orientation.array, dtype=float)
+    horizontal = np.linalg.norm(normal[:2])
+    if not np.isfinite(normal).all() or horizontal == 0:
+        raise ValueError(f"Cannot verify facade for {glazing.Uid}")
+    direction = normal[:2] / horizontal
+    center = np.asarray(glazing.getWeightCenter(), dtype=float)
+    for distance in (0.2, 0.05, 0.01, 0.001):
+        minus = shapely.contains_xy(room, *(center[:2] - direction * distance))
+        plus = shapely.contains_xy(room, *(center[:2] + direction * distance))
+        if minus != plus:
+            return Vector(-normal if plus else normal)
+
+    wall = glazing.parentFace
+    wall_normal = np.asarray(wall.normal, dtype=float)
+    horizontal_squared = np.dot(wall_normal[:2], wall_normal[:2])
+    if horizontal_squared > 0:
+        base = center[:2] + wall_normal[:2] * (
+            wall_normal[2] * (center[2] - wall.level) / horizontal_squared
+        )
+        if shapely.distance(room.boundary, shapely.Point(base)) <= 0.05:
+            return Vector(normal)
+    raise ValueError(f"Cannot verify facade for {glazing.Uid}")
+
+
+def pressureInput(windVector: Vector, glazing: MoosasGlazing, *, model_bounds=None, orientation=None):
     """
         Xgb pressure prediction input
         wind_direction: wind dir in DEGREE
@@ -68,7 +94,8 @@ def pressureInput(windVector: Vector, glazing: MoosasGlazing, *, model_bounds=No
         buildBoundBox[1][1] - buildBoundBox[0][1],
         buildBoundBox[1][2] - buildBoundBox[0][2]
     ]
-    ori = _calculate_orientation(glazing.orientation)
+    facade_normal = glazing.orientation if orientation is None else orientation
+    ori = _calculate_orientation(facade_normal)
     WidthToDepth, heightToDepth, verticalDimensionIdx, reverse = 0, 0, 0, 0
     if (45 < ori <= 135) or (225 < ori <= 315):
         WidthToDepth, heightToDepth = buildingSize3d[1] / buildingSize3d[0], buildingSize3d[2] / buildingSize3d[0]
@@ -76,9 +103,12 @@ def pressureInput(windVector: Vector, glazing: MoosasGlazing, *, model_bounds=No
         WidthToDepth, heightToDepth = buildingSize3d[0] / buildingSize3d[1], buildingSize3d[2] / buildingSize3d[1]
         verticalDimensionIdx = 1
 
-    theta = abs(ori - windVector.azimuth(False))
-    if theta > 180:
-        theta = 360 - theta
+    # Compare the two horizontal directions directly. The facade's historical
+    # orientation index is in degrees, while Vector.azimuth(False) is radians.
+    normal_xy = np.asarray(facade_normal.array[:2], dtype=float)
+    wind_xy = np.asarray(windVector.array[:2], dtype=float)
+    magnitude = np.linalg.norm(normal_xy) * np.linalg.norm(wind_xy)
+    theta = np.degrees(np.arccos(np.clip(np.dot(normal_xy, wind_xy) / magnitude, -1, 1))) if magnitude > 0 else 0.0
     WidthToDepth = round((WidthToDepth - 0.4) / 2.1, 2)
     heightToDepth = round((heightToDepth - 0.1) / 0.9, 2)
     theta = round(theta / 180, 2)
@@ -90,17 +120,30 @@ def pressureInput(windVector: Vector, glazing: MoosasGlazing, *, model_bounds=No
 
     """boundary box of the wall faces"""
     wallBoundBox = [1e+9, -1e+9, 1e+9, -1e+9]
-    for v in shapely.get_coordinates(glazing.parentFace.face, include_z=True):
+    wall_vertices = shapely.get_coordinates(glazing.parentFace.face, include_z=True)
+    glazing_vertices = shapely.get_coordinates(glazing.face, include_z=True)
+    for v in wall_vertices:
         ht, hn = round(float(v[2]), 2), round(float(v[verticalDimensionIdx]), 2)
         wallBoundBox[0] = min(ht, wallBoundBox[0])
         wallBoundBox[1] = max(ht, wallBoundBox[1])
         wallBoundBox[2] = min(hn, wallBoundBox[2])
         wallBoundBox[3] = max(hn, wallBoundBox[3])
 
+    # A window fragment at a facade corner can lie on a different plane
+    # from its parent wall. In that case the parent's horizontal extent
+    # describes the wrong facade (and may even be zero).
+    wall_normal = np.asarray(glazing.parentFace.normal, dtype=float)
+    window_normal = np.asarray(glazing.normal, dtype=float)
+    if abs(np.dot(wall_normal, window_normal)) < 1e-6:
+        horizontal = glazing_vertices[:, verticalDimensionIdx]
+        wallBoundBox[2] = float(horizontal.min())
+        wallBoundBox[3] = float(horizontal.max())
+
     """weight center of the glazing faces"""
-    vMean = np.mean(shapely.get_coordinates(glazing.face, include_z=True)[:-1], axis=0)
+    vMean = np.mean(glazing_vertices[:-1], axis=0)
     height = round((vMean[2] - wallBoundBox[0]) / (wallBoundBox[1] - wallBoundBox[0]), 2)
-    horizon = round((vMean[verticalDimensionIdx] - wallBoundBox[2]) / (wallBoundBox[3] - wallBoundBox[2]), 2)
+    horizontal_span = wallBoundBox[3] - wallBoundBox[2]
+    horizon = round((vMean[verticalDimensionIdx] - wallBoundBox[2]) / horizontal_span, 2) if horizontal_span > 0 else 0.5
 
     if reverse == 1:
         horizon = 1 - horizon
