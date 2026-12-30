@@ -223,7 +223,7 @@ Simulation outputs belong in caller-owned workspaces, not this tool directory.
 
 ### 结构和范围
 
-每个模板的 `BuildingTemplate` 包含 `Space`（`air_exchange`、`internal_gains`、`system`）和按构造分组的 `Envelope`（`exterior_wall`、`interior_wall`、`floor`、`ground`、`roof`、`window`、`skylight`）。空间 schedule 及围护结构的 U/SHGC 接入 Energy 适配器；可见光属性不作为太阳光学量使用。构造级 `air_leakage_per_area` 和 `opening_ratio` 保留于模板快照，目前 AFN/Radiance 求解器尚不消费这些字段。
+每个模板的 `BuildingTemplate` 包含 `Space`（`air_exchange`、`internal_gains`、`system`）和按构造分组的 `Envelope`（`exterior_wall`、`interior_wall`、`floor`、`ground`、`roof`、`window`、`skylight`）。空间 schedule 及围护结构的 U/SHGC 接入 Energy 适配器；可见光属性不作为太阳光学量使用。构造级 `opening_ratio` 由 AFN 读取为默认开启面积比；`air_leakage_per_area` 保留于模板快照。
 
 模板参数使用统一值来源对象，逐个字段选择单值或外部 schedule：
 
@@ -235,7 +235,7 @@ Simulation outputs belong in caller-owned workspaces, not this tool directory.
 
 `.sch` 是 JSON 文件，包含具名且带单位的 8760 小时数组。文件路径相对模板包目录，禁止绝对路径和越界引用；参数与 schedule 单位必须一致。加载模板时会展开并校验 schedule，随建筑模板快照一并持久化，因此模型重新载入不依赖原 `.sch` 文件。Energy 不支持围护结构的动态 U/SHGC，若指定此类 schedule 会明确报错。
 
-模板数据保留 `visible_reflectance`、`visible_transmittance`、`air_leakage_per_area` 和 `opening_ratio`，但目前它们不改变 Radiance/AFN 模拟。`air_leakage_per_area` 是模板场景参数，不应与空间渗透 ACH 混淆。
+模板数据保留 `visible_reflectance`、`visible_transmittance`、`air_leakage_per_area` 和 `opening_ratio`。AFN 使用常量 `opening_ratio` 作为继承开口的面积比例。`air_leakage_per_area` 是模板场景参数，不应与空间渗透 ACH 混淆。
 
 围护结构按构造组保存直接的 SI 数值：U 值使用 W/(m²·K)，SHGC 使用无量纲值。Energy 将这些直接输入映射到等效表面属性；模板不执行表格选列、方位适用性或 WWR 合规判断。
 
