@@ -15,7 +15,15 @@ from ...model.building_templates import (
     space_template, resolve_zone_settings, readonly, expand_schedule,
 )
 from ...transform.geometry.geos import Projection, Vector
-from .._surfaces import _room_region, partition_adjacency
+from .._surfaces import (
+    _room_region,
+    height_band as _height_band,
+    owner_extent as _owner_extent,
+    partition_adjacency,
+    resolve_planar_element_geometry,
+    space_elevation_bounds,
+    surface_projection as _surface_projection,
+)
 from ..contracts import OCCUPANT_SENSIBLE_HEAT_W
 
 
@@ -341,101 +349,25 @@ def _ground_parts(geometry, projection, ground):
     return (('ground', below), ('outdoors', shapely.difference(geometry, below)))
 
 
-def _height_band(footprint, projection, lo, hi):
-    """Clip a UV surface to world Z limits, retaining its original holes."""
-    x0,y0,x1,y1=footprint.bounds
-    vertices=[np.array(p,float) for p in [(x0,y0),(x1,y0),(x1,y1),(x0,y1)]]
-    a,b=float(projection.axisX[2]),float(projection.axisY[2])
-    origin=float(projection.origin.array[2])
-    for height,sign in ((lo,1.),(hi,-1.)):
-        clipped=[]
-        for start,end in zip(vertices,vertices[1:]+vertices[:1]):
-            u=sign*(a*start[0]+b*start[1]+origin-height)
-            v=sign*(a*end[0]+b*end[1]+origin-height)
-            if u>=0:clipped.append(start)
-            if (u>=0)!=(v>=0):clipped.append(start+(end-start)*u/(u-v))
-        vertices=clipped
-        if len(vertices)<3:return shapely.GeometryCollection()
-    return shapely.intersection(footprint,shapely.Polygon(vertices))
-
-
-def _owner_extent(space, projection, normal, center, footprint, *, height_bounds=None):
-    """Intersect a surface plane with a room's vertical footprint extrusion."""
-    if footprint.is_empty or footprint.area<=1e-12:
-        return shapely.GeometryCollection()
-    region = _room_region(space.force_2d())
-    footprint = shapely.set_precision(footprint,0)
-    if abs(normal[2]) > .999999:
-        world = shapely.force_3d(region,z=float(center[2]))
-        uv = shapely.force_2d(projection.toUV(world))
-        return shapely.intersection(footprint,shapely.buffer(uv,1e-6,join_style='mitre'))
-    # topLevel performs full floor/ceiling area validation. Repeating that for
-    # every shared face/trace is quadratic for old whole-floor interfaces.
-    # The cache belongs to one immutable build_energy_input request only.
-    key=id(space)
-    if height_bounds is None:
-        lo,hi=float(space.level),float(space.topLevel)
-    else:
-        if key not in height_bounds:
-            height_bounds[key]=(float(space.level),float(space.topLevel))
-        lo,hi=height_bounds[key]
-    if abs(normal[2]) > 1e-6:
-        # General planar intersection with the room's footprint extrusion.
-        # XY is an invertible affine map of UV for any nonvertical plane.
-        # This covers both real inclined slabs and tiny legacy wall tilt.
-        from shapely.affinity import affine_transform
-        basis=np.column_stack((projection.axisX[:2],projection.axisY[:2]))
-        inverse=np.linalg.inv(basis)
-        offset=-inverse@projection.origin.array[:2]
-        uv=affine_transform(shapely.buffer(region,1e-6,join_style='mitre'),
-            [inverse[0,0],inverse[0,1],inverse[1,0],inverse[1,1],offset[0],offset[1]])
-        patch=shapely.intersection(footprint,uv)
-        if patch.is_empty:return patch
-        return _height_band(patch,projection,lo,hi)
-    tangent = np.array([-normal[1],normal[0]])
-    span = max(footprint.bounds[2]-footprint.bounds[0],footprint.bounds[3]-footprint.bounds[1])*2+10
-    polygons = []
-    # Offset the line, not the room. Buffering touching holes creates phantom
-    # ownership along their shared edge; curved micron buffers also triggered
-    # zero-length GEOS overlay edges in legacy files. All three traces are
-    # projected back onto the original surface plane before taking their union.
-    xy_normal=normal[:2]/np.linalg.norm(normal[:2])
-    for distance in (0.,1e-6,-1e-6):
-        shift=xy_normal*distance
-        line = shapely.LineString((center[:2]+shift-span*tangent,center[:2]+shift+span*tangent))
-        crossing = shapely.intersection(line,region)
-        for segment in shapely.get_parts(crossing):
-            if shapely.get_dimensions(segment)!=1:
-                continue
-            xy = shapely.get_coordinates(segment)
-            if len(xy)<2 or np.linalg.norm(xy[0]-xy[-1])<=1e-12:
-                continue
-            a,b = xy[0]-shift,xy[-1]-shift
-            quad = shapely.Polygon(((a[0],a[1],lo),(b[0],b[1],lo),(b[0],b[1],hi),(a[0],a[1],hi)))
-            polygons.append(shapely.force_2d(projection.toUV(quad)))
-    patch=shapely.intersection(footprint,shapely.union_all(polygons))
-    return patch if patch.area>1e-12 else shapely.GeometryCollection()
-
-
 def _adjacency_parts(space, owner_ids, spaces, footprint, projection, normal, center, *, height_bounds=None):
     """Partition partial shared boundaries without using a zone-level outer flag."""
-    own = _owner_extent(space,projection,normal,center,footprint,height_bounds=height_bounds)
+    own = _owner_extent(space, projection, normal, center, footprint, height_bounds=height_bounds)
     # Old shared Wall references include users outside the current face patch.
     # Their zero-area intersection has NaN bounds; never build a cut line from it.
-    if own.is_empty or own.area<=1e-7:
+    if own.is_empty or own.area <= 1e-7:
         return []
-    if footprint.area-own.area<1e-5:
-        own=footprint
+    if footprint.area - own.area < 1e-5:
+        own = footprint
 
     def neighbors():
-        for owner in sorted(owner_ids-{str(space.id)}):
+        for owner in sorted(owner_ids - {str(space.id)}):
             if owner not in spaces:
                 raise ValueError(f'{space.id}: unknown boundary owner {owner}')
-            yield owner, _owner_extent(spaces[owner],projection,normal,center,own,height_bounds=height_bounds)
+            yield owner, _owner_extent(spaces[owner], projection, normal, center, own, height_bounds=height_bounds)
 
     zone_id = str(space.id)
     return [(None, patch, {zone_id}) if other is None else ('adiabatic', patch, {zone_id, other})
-            for other, patch in partition_adjacency(zone_id, own, neighbors())]
+            for other, patch in partition_adjacency(zone_id, own, neighbors(), strip_width=2e-3)]
 
 
 def _construct_surface(element, zone, role, boundary, area, normal, owners, settings, defaults, suffix, partition_side=None,
@@ -527,25 +459,6 @@ def _construct_surface(element, zone, role, boundary, area, normal, owners, sett
         settings.get('_template_id',''),radiation_geometry)
 
 
-def _surface_projection(center, normal):
-    """Use a metric orthonormal frame even for almost horizontal surfaces.
-
-    Projection's legacy automatic horizontal-plane shortcut can select global
-    X for a tilted normal. That nonorthogonal basis distorts UV area, although
-    inverse-transformed radiation rings retain their true physical area.
-    """
-    normal=np.asarray(normal,dtype=float)
-    projection=Projection(Vector(center),Vector(normal))
-    normal=np.asarray(projection.axisZ,dtype=float)
-    axis_x=np.asarray(projection.axisX,dtype=float)
-    component=float(np.dot(axis_x,normal))
-    if abs(component)<=1e-12:
-        return projection
-    axis_x=axis_x-component*normal
-    axis_x/=np.linalg.norm(axis_x)
-    return Projection(Vector(center),Vector(normal),Vector(axis_x))
-
-
 def _radiation_geometry(geometry, projection):
     def ring(points):
         return tuple(tuple(float(v) for v in shapely.get_coordinates(
@@ -614,14 +527,26 @@ def build_energy_input(model, weather, *, defaults=None, zone_ids=None, start_ho
     owners = {}
     owner_height_bounds = {}
     element_geometry = {}
-    spaces = {str(space.id):space for space in list(model.spaceList)+list(model.voidList)}
+    # Only active thermal zones participate in adiabatic inter-zone adjacency.
+    # Open courtyards/lightwells/pilotis in model.voidList remain outdoors.
+    spaces = {str(space.id): space for space in model.spaceList}
+    active_space_ids = set(spaces)
+    void_spaces = {str(v.id): v for v in getattr(model, 'voidList', ()) if str(v.id) not in active_space_ids}
+    void_owners = set()
     for space in spaces.values():
         for element in space.getAllFaces(to_dict=False):
-            owners.setdefault(str(element.Uid),set()).add(str(space.id))
-            owners[str(element.Uid)].update(str(v) for v in element.space)
-    selected = {str(v) for v in zone_ids} if zone_ids is not None else {str(s.id) for s in model.spaceList}
-    if selected - {str(s.id) for s in model.spaceList}:
-        raise ValueError('Unknown zone_ids: ' + ', '.join(sorted(selected-{str(s.id) for s in model.spaceList})))
+            uid = str(element.Uid)
+            owners.setdefault(uid, set()).add(str(space.id))
+            declared = [str(v) for v in element.space]
+            owners[uid].update(v for v in declared if v in active_space_ids)
+            if any(v in void_spaces for v in declared):
+                void_owners.add(uid)
+    for vspace in void_spaces.values():
+        for element in vspace.getAllFaces(to_dict=False):
+            void_owners.add(str(element.Uid))
+    selected = {str(v) for v in zone_ids} if zone_ids is not None else set(active_space_ids)
+    if selected - active_space_ids:
+        raise ValueError('Unknown zone_ids: ' + ', '.join(sorted(selected - active_space_ids)))
     sun = _solar_vectors(weather, defaults)
     ghi = np.maximum(np.asarray(weather.global_radiation),0)
     dhi = np.clip(np.asarray(weather.diffuse_radiation),0,ghi)
@@ -680,26 +605,68 @@ def build_energy_input(model, weather, *, defaults=None, zone_ids=None, start_ho
                     after=region.contains(shapely.Point(center[:2]+direction*.001))
                     if after and not before:normal=-normal
                     elif before==after and np.dot(normal,center-room_center)<0:normal=-normal
-                projection = _surface_projection(center,normal)
+                projection = _surface_projection(center, normal)
                 from ...transform.geometry.polygon import planar_surface
-                uv=[p for face in np.asarray(element.face).flatten() for p in shapely.get_parts(planar_surface(projection.toUV(face)))]
-                footprint = shapely.union_all([shapely.Polygon(p.exterior) for p in uv])
                 openings = list(element.glazingElement)
-                aperture = {}
-                for opening in openings:
-                    shapes=[planar_surface(projection.toUV(f)) for f in np.asarray(opening.face).flatten()]
-                    aperture[str(opening.Uid)]=shapely.intersection(shapely.normalize(footprint),shapely.normalize(shapely.union_all(shapes)))
-                # Preserve geometric holes even when no separate glazing/air
-                # object has been attached; never manufacture opaque material.
-                opaque=shapely.difference(shapely.normalize(shapely.union_all(uv)),shapely.normalize(shapely.union_all(list(aperture.values()))))
-                es = {**element.settings, **surface_overrides.get(str(element.Uid),{})}
-                es.update(es.get('side_overrides',{}).get(str(space.id),{}))
+                z_bounds_list = [space_elevation_bounds(spaces[oid], owner_height_bounds) for oid in eo if oid in spaces]
+                owner_z_bounds = (min(b[0] for b in z_bounds_list), max(b[1] for b in z_bounds_list)) if z_bounds_list else None
+                sibling_shapes = []
+                if role == 'wall' and openings:
+                    for other in groups.get('MoosasWall', ()):
+                        if other is element or getattr(other, 'category', 0) == 2:
+                            continue
+                        okey = id(other)
+                        if okey not in element_geometry:
+                            element_geometry[okey] = (
+                                np.asarray(other.normal, dtype=float).copy(),
+                                np.asarray(other.getWeightCenter(), dtype=float).reshape(-1).copy(),
+                            )
+                        onorm, ocenter = element_geometry[okey]
+                        on_len = float(np.linalg.norm(onorm))
+                        if on_len <= 1e-12:
+                            continue
+                        if abs(float(np.dot(onorm / on_len, normal))) <= 0.999:
+                            continue
+                        if abs(float(np.dot(ocenter - center, normal))) > 0.02:
+                            continue
+                        ofaces = [f for f in np.asarray(other.face, dtype=object).flatten() if f is not None]
+                        if ofaces:
+                            sibling_shapes.extend(planar_surface(projection.toUV(f)) for f in ofaces)
+                resolved = resolve_planar_element_geometry(
+                    element,
+                    projection,
+                    normal,
+                    center,
+                    active_owner_ids=eo,
+                    all_active_space_ids=active_space_ids,
+                    owner_z_bounds=owner_z_bounds,
+                    sibling_wall_shapes=sibling_shapes,
+                )
+                for msg in resolved.diagnostics:
+                    note = f'{space.id}/{element.Uid}: {msg}'
+                    if note not in notes:
+                        notes.append(note)
+                footprint = resolved.footprint
+                aperture = resolved.apertures
+                opaque = resolved.opaque
+                es = {**element.settings, **surface_overrides.get(str(element.Uid), {})}
+                es.update(es.get('side_overrides', {}).get(str(space.id), {}))
                 side_id = f'{space.id}/{element.Uid}/{role}'
-                es.update(surface_overrides.get(side_id,{}))
+                es.update(surface_overrides.get(side_id, {}))
                 boundary = es.get('boundary_condition')
-                if boundary is None and (str(element.Uid) in mass_ids or (not element.isOuter and len(eo)==1)):
+                uid_str = str(element.Uid)
+                if boundary is None and (uid_str in mass_ids or (not element.isOuter and len(eo) == 1 and uid_str not in void_owners)):
                     boundary = 'adiabatic'
-                adjacency = _adjacency_parts(space,eo,spaces,footprint,projection,normal,center,height_bounds=owner_height_bounds) if len(eo)>1 else ((None,footprint,eo),)
+                if len(eo) > 1:
+                    adjacency = _adjacency_parts(space, eo, spaces, footprint, projection, normal, center, height_bounds=owner_height_bounds)
+                elif uid_str in void_owners:
+                    own = _owner_extent(space, projection, normal, center, footprint, height_bounds=owner_height_bounds)
+                    if own.is_empty or own.area <= 1e-7:
+                        adjacency = ()
+                    else:
+                        adjacency = ((None, footprint if footprint.area - own.area < 1e-5 else own, eo),)
+                else:
+                    adjacency = ((None, footprint, eo),)
                 parts=[]
                 for inferred,patch,patch_owners in adjacency:
                     bc=boundary or inferred
@@ -745,7 +712,7 @@ def build_energy_input(model, weather, *, defaults=None, zone_ids=None, start_ho
                                 notes.append(f'{space.id}/{opening.Uid}: grade-plane skylight remains exposed; ground contact was inferred only for opaque construction.')
                         gs = templated(opening,gs,gr,gs.get('boundary_condition',bc),
                             (f'{space.id}/{opening.Uid}/{gr}',f'{space.id}/{opening.Uid}/{gr}{suffix}'))
-                        surfaces.append(_construct_surface(opening,space,gr,gs.get('boundary_condition',bc),ga,normal,owners[str(opening.Uid)],gs,defaults,suffix,
+                        surfaces.append(_construct_surface(opening,space,gr,gs.get('boundary_condition',bc),ga,normal,owners.get(str(opening.Uid),eo),gs,defaults,suffix,
                             radiation_geometry=_radiation_geometry(shapely.intersection(aperture[str(opening.Uid)],patch),projection)))
         surfaces.sort(key=lambda surface:surface.surface_id)
         if not surfaces:

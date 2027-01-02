@@ -13,7 +13,14 @@ import numpy as np
 import shapely
 
 from ...utils.constant import afn
-from .._surfaces import _room_region, partition_adjacency
+from .._surfaces import (
+    _room_region,
+    owner_extent,
+    partition_adjacency,
+    resolve_planar_element_geometry,
+    space_elevation_bounds,
+    surface_projection,
+)
 from ..contracts import OCCUPANT_SENSIBLE_HEAT_W
 
 
@@ -168,7 +175,11 @@ def _shared_slabs(spaces, groups, selected):
     return split, patches
 
 
-def _slab_patches(slab, sides, spaces):
+def _has_3d_geometry(element):
+    return getattr(element, 'face', None) is not None and hasattr(element, 'getWeightCenter')
+
+
+def _slab_patches(slab, sides, spaces, *, active_space_ids=None, height_bounds=None, diagnostics=None):
     """Split each horizontal patch once, first by the rooms below, then above."""
     rooms = {z: _room_region(spaces[z].force_2d()) for z in sides}
 
@@ -176,15 +187,41 @@ def _slab_patches(slab, sides, spaces):
         owners = ((z, region.intersection(rooms[z])) for z in sides if sides[z] == side)
         return partition_adjacency(slab.Uid, region, owners)
 
-    opaque = _room_region(slab.force_2d())
-    openings = []
-    if slab.glazingElement:
-        outline = shapely.union_all([shapely.Polygon(p.exterior) for p in shapely.get_parts(opaque)])
+    if _has_3d_geometry(slab):
+        center = np.asarray(slab.getWeightCenter(), dtype=float).reshape(3)
+        normal = np.asarray(slab.normal, dtype=float).reshape(3)
+        normal = normal / np.linalg.norm(normal)
+        projection = surface_projection(center, normal)
+        resolved = resolve_planar_element_geometry(
+            slab,
+            projection,
+            normal,
+            center,
+            active_owner_ids=set(sides),
+            all_active_space_ids=active_space_ids,
+        )
+        if diagnostics is not None:
+            for msg in resolved.diagnostics:
+                diagnostics.append(f'{slab.Uid}: {msg}')
+        opaque = shapely.force_2d(projection.toWorld(resolved.opaque)) if not resolved.opaque.is_empty else shapely.GeometryCollection()
+        openings = []
         for glass in slab.glazingElement:
-            opening = outline.intersection(_room_region(glass.force_2d()))
-            opaque = opaque.difference(opening)
-            if glass.category != 2:  # Air openings have no glazing.
-                openings.append((glass, opening))
+            if glass.category == 2:  # Air openings have no glazing.
+                continue
+            ap_uv = resolved.apertures.get(str(glass.Uid), shapely.GeometryCollection())
+            if ap_uv.is_empty or ap_uv.area <= 1e-10:
+                continue
+            openings.append((glass, shapely.force_2d(projection.toWorld(ap_uv))))
+    else:
+        opaque = _room_region(slab.force_2d())
+        openings = []
+        if slab.glazingElement:
+            outline = shapely.union_all([shapely.Polygon(p.exterior) for p in shapely.get_parts(opaque)])
+            for glass in slab.glazingElement:
+                opening = outline.intersection(_room_region(glass.force_2d()))
+                opaque = opaque.difference(opening)
+                if glass.category != 2:  # Air openings have no glazing.
+                    openings.append((glass, opening))
 
     for element, region in [(slab, opaque), *openings]:
         for below, lower in parts(region, 'MoosasCeiling'):
@@ -228,6 +265,10 @@ class BalanceModel:
         self.coupling = np.zeros((n, n))
         # Project each face once per build, without persisting geometry-dependent values.
         areas = {}
+        resolved_hosts = {}
+        elem_geom = {}
+        height_bounds = {}
+        self.diagnostics = []
 
         def gross_area(face):
             if (key := id(face)) not in areas:
@@ -237,30 +278,216 @@ class BalanceModel:
         def opaque_area(face):
             return max(0.0, gross_area(face) - sum(gross_area(g) for g in getattr(face, 'glazingElement', ())))
 
-        surfaces = {}
+        def get_elem_geom(face):
+            key = id(face)
+            if key not in elem_geom:
+                n = np.asarray(face.normal, dtype=float).reshape(3)
+                n_len = float(np.linalg.norm(n))
+                n = n / n_len if n_len > 1e-12 else np.array([0., 0., 1.])
+                c = np.asarray(face.getWeightCenter(), dtype=float).reshape(3)
+                elem_geom[key] = (c, n)
+            return elem_geom[key]
+
+        active_space_ids = set(spaces)
+        void_spaces = {str(v.id): v for v in getattr(model, 'voidList', ()) if str(v.id) not in active_space_ids}
+        void_uids = set()
         groups_by_zone = {name: space.getAllFaces(to_dict=True) for name, space in spaces.items()}
+        host_owners = {}
+        for name, groups in groups_by_zone.items():
+            for role in ('MoosasWall', 'MoosasFloor', 'MoosasCeiling', 'InternalMass'):
+                for face in groups.get(role, ()):
+                    uid = str(face.Uid)
+                    host_owners.setdefault(uid, set()).add(name)
+                    declared = [str(v) for v in getattr(face, 'space', ())]
+                    host_owners[uid].update(v for v in declared if v in active_space_ids)
+                    if any(v in void_spaces for v in declared):
+                        void_uids.add(uid)
+        for vspace in void_spaces.values():
+            for face in vspace.getAllFaces(to_dict=False):
+                void_uids.add(str(face.Uid))
+
+        def resolve_host(face, role, eo):
+            key = id(face)
+            if key in resolved_hosts:
+                return resolved_hosts[key]
+            center, normal = get_elem_geom(face)
+            projection = surface_projection(center, normal)
+            z_bounds_list = [space_elevation_bounds(spaces[oid], height_bounds) for oid in eo if oid in spaces]
+            owner_z_bounds = (
+                (min(b[0] for b in z_bounds_list), max(b[1] for b in z_bounds_list))
+                if z_bounds_list else None
+            )
+            sibling_shapes = []
+            if role == 'MoosasWall' and getattr(face, 'glazingElement', ()):
+                from ...transform.geometry.polygon import planar_surface
+                seen_sib = {id(face)}
+                for oid in eo:
+                    for other in groups_by_zone.get(oid, {}).get('MoosasWall', ()):
+                        if id(other) in seen_sib or getattr(other, 'category', 0) == 2 or not _has_3d_geometry(other):
+                            continue
+                        seen_sib.add(id(other))
+                        ocenter, onorm = get_elem_geom(other)
+                        if abs(float(np.dot(onorm, normal))) <= 0.999:
+                            continue
+                        if abs(float(np.dot(ocenter - center, normal))) > 0.02:
+                            continue
+                        ofaces = [f for f in np.asarray(other.face, dtype=object).flatten() if f is not None]
+                        if ofaces:
+                            sibling_shapes.extend(planar_surface(projection.toUV(f)) for f in ofaces)
+            resolved = resolve_planar_element_geometry(
+                face,
+                projection,
+                normal,
+                center,
+                active_owner_ids=eo,
+                all_active_space_ids=active_space_ids,
+                owner_z_bounds=owner_z_bounds,
+                sibling_wall_shapes=sibling_shapes,
+            )
+            for msg in resolved.diagnostics:
+                note = f'{face.Uid}: {msg}'
+                if note not in self.diagnostics:
+                    self.diagnostics.append(note)
+            data = (projection, center, normal, resolved)
+            resolved_hosts[key] = data
+            return data
+
         split, patches = _shared_slabs(spaces, groups_by_zone, self.index.keys())
+        # Initialize am with net floor area; wall gross areas are added below.
+        self.am[:] = self.area
+
+        surfaces = {}
+        handled_3d_hosts = set()
+        attached_opening_uids = set()
+        partial_3d_items = []
         for name, groups in groups_by_zone.items():
             zone_index = self.index.get(name)
-            if zone_index is not None:
-                # ISO 13790 effective mass area requested for Moosas: gross
-                # wall area plus the room's net floor area.
-                self.am[zone_index] = sum(map(gross_area, groups.get('MoosasWall', ()))) + self.area[zone_index]
-                for role in ('MoosasWall', 'MoosasFloor', 'MoosasCeiling', 'InternalMass'):
-                    for face in groups.get(role, ()):
-                        if face.Uid not in split:
-                            self._add_mass(zone_index, face, opaque_area(face))
-                for role in ('MoosasGlazing', 'MoosasSkylight'):
-                    self.at[zone_index] += sum(gross_area(f) for f in groups.get(role, ()) if f.Uid not in split)
-            for role in ('MoosasWall', 'MoosasFloor', 'MoosasCeiling', 'MoosasGlazing', 'MoosasSkylight'):
+            for role in ('MoosasWall', 'MoosasFloor', 'MoosasCeiling', 'InternalMass'):
                 for face in groups.get(role, ()):
                     if face.Uid in split:
                         continue
                     uid = str(face.Uid)
+                    is_air_host = getattr(face, 'category', 0) == 2
+                    if _has_3d_geometry(face):
+                        for g in getattr(face, 'glazingElement', ()):
+                            attached_opening_uids.add(str(g.Uid))
+                        eo = host_owners[uid]
+                        projection, center, normal, resolved = resolve_host(face, role, eo)
+                        if uid in handled_3d_hosts:
+                            continue
+                        handled_3d_hosts.add(uid)
+                        footprint = resolved.footprint
+                        opaque = resolved.opaque
+                        openings = list(getattr(face, 'glazingElement', ()))
+                        is_partial = False
+                        if role == 'MoosasWall' and (len(eo) > 1 or uid in void_uids):
+                            if len(eo) == 1:
+                                own_only = owner_extent(spaces[next(iter(eo))], projection, normal, center, footprint, height_bounds=height_bounds)
+                                is_partial = footprint.area - own_only.area > 1e-4
+                            else:
+                                own_map = {
+                                    oid: owner_extent(spaces[oid], projection, normal, center, footprint, height_bounds=height_bounds)
+                                    for oid in sorted(eo)
+                                }
+                                is_partial = any(footprint.area - p.area > 1e-4 for p in own_map.values())
+                        if is_partial:
+                            # Partition partial / void-spanning wall symmetrically per owner.
+                            owner_extents = {
+                                oid: owner_extent(spaces[oid], projection, normal, center, footprint, height_bounds=height_bounds)
+                                for oid in sorted(eo)
+                            }
+                            emitted_pairs = set()
+                            for oid in sorted(eo):
+                                own = owner_extents[oid]
+                                if own.is_empty or own.area <= 1e-7:
+                                    continue
+                                if footprint.area - own.area < 1e-5:
+                                    own = footprint
+                                neighbors = [(o, owner_extents[o]) for o in sorted(eo - {oid}) if not owner_extents[o].is_empty]
+                                for other, patch in partition_adjacency(oid, own, neighbors, strip_width=2e-3):
+                                    if other is not None:
+                                        pair = tuple(sorted((oid, other)))
+                                        if pair in emitted_pairs:
+                                            continue
+                                        emitted_pairs.add(pair)
+                                        p_owners = {oid, other}
+                                    else:
+                                        p_owners = {oid}
+                                    p_gross = float(shapely.area(shapely.intersection(footprint, patch)))
+                                    p_opaque = float(shapely.area(shapely.intersection(opaque, patch)))
+                                    if not is_air_host and p_gross > 1e-7:
+                                        for z in p_owners:
+                                            if (zi := self.index.get(z)) is not None:
+                                                self.am[zi] += p_gross
+                                    if not is_air_host and p_opaque > 1e-7:
+                                        partial_3d_items.append(dict(face=face, owners=p_owners, role=role, area=p_opaque, exposed=(other is None or uid in void_uids)))
+                                    for g in openings:
+                                        if getattr(g, 'category', 0) == 2:
+                                            continue
+                                        ap = resolved.apertures.get(str(g.Uid))
+                                        if ap is None or ap.is_empty:
+                                            continue
+                                        p_ga = float(shapely.area(shapely.intersection(ap, patch)))
+                                        if p_ga > 1e-7:
+                                            g_role = 'MoosasGlazing'
+                                            partial_3d_items.append(dict(face=g, owners=p_owners, role=g_role, area=p_ga, exposed=(other is None or uid in void_uids)))
+                        else:
+                            # Standard 1-owner or full-contact 1-to-1 shared 3D surface.
+                            gross_val = float(footprint.area)
+                            opaque_val = float(opaque.area)
+                            if not is_air_host:
+                                for z in eo:
+                                    if (zi := self.index.get(z)) is not None:
+                                        if role == 'MoosasWall':
+                                            self.am[zi] += gross_val
+                                        self._add_mass(zi, face, opaque_val)
+                                if role != 'InternalMass' and opaque_val > 1e-7:
+                                    partial_3d_items.append(dict(
+                                        face=face, owners=set(eo), role=role, area=opaque_val,
+                                        pre_added=True, exposed=(uid in void_uids),
+                                    ))
+                            for g in openings:
+                                if getattr(g, 'category', 0) == 2:
+                                    continue
+                                ap = resolved.apertures.get(str(g.Uid))
+                                if ap is None or ap.is_empty:
+                                    continue
+                                ga = float(ap.area)
+                                if ga <= 1e-7:
+                                    continue
+                                g_role = 'MoosasGlazing' if role == 'MoosasWall' else 'MoosasSkylight'
+                                for z in eo:
+                                    if (zi := self.index.get(z)) is not None:
+                                        self.at[zi] += ga
+                                partial_3d_items.append(dict(
+                                    face=g, owners=set(eo), role=g_role, area=ga,
+                                    pre_added=True, exposed=(uid in void_uids),
+                                ))
+                    else:
+                        # Lightweight mock path (e.g. SimpleNamespace without 3D .face).
+                        if zone_index is not None:
+                            if role == 'MoosasWall' and not is_air_host:
+                                self.am[zone_index] += gross_area(face)
+                            if not is_air_host:
+                                self._add_mass(zone_index, face, opaque_area(face))
+                        if role != 'InternalMass' and not is_air_host:
+                            record = surfaces.setdefault(uid, {'face': face, 'owners': set(), 'role': role})
+                            record['owners'].add(name)
+            for role in ('MoosasGlazing', 'MoosasSkylight'):
+                for face in groups.get(role, ()):
+                    if face.Uid in split or str(face.Uid) in attached_opening_uids:
+                        continue
+                    if getattr(face, 'category', 0) == 2:
+                        continue
+                    if _has_3d_geometry(face) and getattr(face, 'parentFace', None) is not None:
+                        continue
+                    if zone_index is not None:
+                        self.at[zone_index] += gross_area(face)
+                    uid = str(face.Uid)
                     record = surfaces.setdefault(uid, {'face': face, 'owners': set(), 'role': role})
                     record['owners'].add(name)
-        self.diagnostics = []
-        for item in chain(surfaces.values(), patches):
+
+        for item in chain(surfaces.values(), patches, partial_3d_items):
             face, owners = item['face'], item['owners']
             selected = sorted(owners.intersection(self.index))
             if not selected:
@@ -269,7 +496,7 @@ class BalanceModel:
             area = item.get('area')
             if area is None:
                 area = gross_area(face) if is_window else opaque_area(face)
-            else:
+            elif not item.get('pre_added'):
                 for name in selected:
                     if is_window:
                         self.at[self.index[name]] += area
@@ -290,8 +517,21 @@ class BalanceModel:
                 if is_window:
                     self.hw[i] += ua
                     self.solar_area[i] += area * max(0.0, float(face.SHGC))
-                elif item['role'] != 'MoosasWall' or bool(getattr(face, 'isOuter', False)):
+                elif item['role'] != 'MoosasWall' or bool(getattr(face, 'isOuter', False)) or item.get('exposed'):
                     self.hem[i] += ua
+        # ISO 13790 5R1C lumps all zone capacitance into C_m (no separate C_air).
+        # An all-glazed / air-bounded shaft segment has zero opaque wall/slab
+        # mass once category-2 air boundaries are excluded; retain its physical
+        # enclosed-air plus glazing-sheet heat capacity instead of failing.
+        for i in range(n):
+            if self.cm[i] <= 0 and self.at[i] > 0 and self.am[i] > 0 and self.volume[i] > 0:
+                air_cm = self.parameters.air_density_kg_m3 * self.parameters.air_specific_heat_j_kgk * self.volume[i]
+                glass_cm = 12600.0 * self.at[i]
+                self.cm[i] = air_cm + glass_cm
+                self.diagnostics.append(
+                    f'{self.zone_ids[i]}: all-glazed/air-bounded zone has zero opaque mass; '
+                    f'using air+glazing heat capacity {self.cm[i]:.1f} J/K'
+                )
         if np.any(self.cm <= 0) or np.any(self.am <= 0) or np.any(self.at <= 0):
             invalid = [self.zone_ids[i] for i in range(n)
                        if self.cm[i] <= 0 or self.am[i] <= 0 or self.at[i] <= 0]
